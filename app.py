@@ -1,2786 +1,2485 @@
-
-from flask import Flask, request, redirect, url_for, render_template_string, flash, Response
-import sqlite3, os, csv, io, datetime, json, html
-from werkzeug.security import generate_password_hash
+from flask import (
+    Flask, request, redirect, url_for, render_template_string,
+    flash, Response, session, abort
+)
+import sqlite3
+import os
+import csv
+import io
+import datetime
+import json
+import html
+import secrets
+import re
+from functools import wraps
+from werkzeug.security import generate_password_hash, check_password_hash
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(APP_DIR, "wa_suite_v2.db")
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "change-this-local-demo-key")
+
+if os.environ.get("RENDER") and not os.environ.get("SECRET_KEY"):
+    raise RuntimeError("Set a strong SECRET_KEY environment variable on Render.")
+
+app.secret_key = os.environ.get("SECRET_KEY", "local-only-change-this-key")
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(
+        os.environ.get("RENDER") or
+        os.environ.get("FLASK_ENV") == "production"
+    ),
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=8)
+)
 
 BUSINESS_TYPES = [
-    "General Business", "LegalTech / Advocates", "Cybersecurity / IT",
-    "Real Estate", "Education / Coaching", "Clinic / Healthcare",
-    "Retail / E-commerce", "Manufacturing", "Hotel / Travel",
-    "Dairy / Agriculture", "Freelancer / Consultant", "Other"
+    "General Business", "Retail", "Real Estate", "Education",
+    "Healthcare", "Professional Services", "Legal Services",
+    "Cyber Security", "Manufacturing", "Other"
 ]
 
 
+# ---------------------------------------------------------
+# DATABASE HELPERS
+# ---------------------------------------------------------
+
 def db():
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    return c
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
 
 
 def now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def esc(s):
-    return str(s or "").strip()
+def esc(value):
+    return html.escape(str(value or ""))
 
 
-def normalize_whatsapp_number(value):
-    """Convert a phone number to WhatsApp international format."""
-    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
-
-    if digits.startswith("00"):
-        digits = digits[2:]
-
-    if len(digits) == 10:
-        digits = "91" + digits
-
-    if not (8 <= len(digits) <= 15):
-        raise ValueError(
-            "Invalid WhatsApp phone number. Include a valid country code."
-        )
-
-    return digits
+def h(value):
+    return esc(value)
 
 
-def h(s):
-    return html.escape(str(s or ""), quote=True)
+def normalize_whatsapp_number(number):
+    number = re.sub(r"\D", "", str(number or ""))
+    if len(number) == 10:
+        number = "91" + number
+    return number
 
+
+def get_setting(key, default=""):
+    conn = db()
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key=?", (key,)
+    ).fetchone()
+    conn.close()
+    return row["value"] if row else default
+
+
+def save_setting(key, value):
+    conn = db()
+    conn.execute("""
+        INSERT INTO settings(key, value)
+        VALUES(?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+    """, (key, str(value)))
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------
+# DATABASE INITIALIZATION
+# ---------------------------------------------------------
 
 def init_db():
-    c = db()
+    conn = db()
+    cur = conn.cursor()
 
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS businesses(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      phone TEXT DEFAULT '',
-      email TEXT DEFAULT '',
-      intro TEXT DEFAULT '',
-      price_info TEXT DEFAULT '',
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS contacts(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      email TEXT DEFAULT '',
-      source TEXT DEFAULT 'Manual',
-      tags TEXT DEFAULT '',
-      opt_in INTEGER DEFAULT 0,
-      created_at TEXT,
-      UNIQUE(business_id,phone)
-    );
-
-    CREATE TABLE IF NOT EXISTS messages(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER,
-      contact_id INTEGER,
-      kind TEXT,
-      body TEXT,
-      status TEXT,
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS campaigns(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER,
-      title TEXT,
-      body TEXT,
-      created_at TEXT,
-      status TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS settings(
-      key TEXT PRIMARY KEY,
-      value TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS ai_business_notes(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      category TEXT NOT NULL,
-      note TEXT NOT NULL,
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS ai_brain_logs(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      question TEXT,
-      answer TEXT,
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS revenue_entries(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      contact_id INTEGER,
-      entry_type TEXT NOT NULL,
-      amount REAL NOT NULL DEFAULT 0,
-      title TEXT NOT NULL,
-      due_date TEXT DEFAULT '',
-      entry_date TEXT DEFAULT '',
-      status TEXT DEFAULT 'Recorded',
-      notes TEXT DEFAULT '',
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS customer_events(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      contact_id INTEGER NOT NULL,
-      event_type TEXT DEFAULT 'Note',
-      event_title TEXT NOT NULL,
-      event_detail TEXT DEFAULT '',
-      event_date TEXT,
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS sales_leads(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      contact_id INTEGER,
-      lead_title TEXT NOT NULL,
-      stage TEXT DEFAULT 'Lead',
-      expected_value REAL DEFAULT 0,
-      probability INTEGER DEFAULT 10,
-      source TEXT DEFAULT 'Manual',
-      lost_reason TEXT DEFAULT '',
-      next_action TEXT DEFAULT '',
-      due_date TEXT DEFAULT '',
-      notes TEXT DEFAULT '',
-      created_at TEXT,
-      updated_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS wa_api_config(
-      business_id INTEGER PRIMARY KEY,
-      phone_number_id TEXT DEFAULT '',
-      waba_id TEXT DEFAULT '',
-      access_token TEXT DEFAULT '',
-      api_version TEXT DEFAULT 'v25.0',
-      webhook_verify_token TEXT DEFAULT '',
-      updated_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS chatbot_knowledge(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      keyword TEXT NOT NULL,
-      answer TEXT NOT NULL,
-      language TEXT DEFAULT 'Both',
-      active INTEGER DEFAULT 1,
-      created_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS saas_users(
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      business_id INTEGER NOT NULL,
-      full_name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      role TEXT DEFAULT 'Owner',
-      active INTEGER DEFAULT 1,
-      created_at TEXT
-    );
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS businesses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            business_type TEXT DEFAULT 'General Business',
+            phone TEXT, email TEXT, address TEXT, website TEXT,
+            description TEXT, created_at TEXT
+        )
     """)
 
-    # Additive migrations: existing contacts and records are retained.
-    for col, definition in [
-        ("customer_type", "TEXT DEFAULT 'New'"),
-        ("followup_status", "TEXT DEFAULT 'Pending'"),
-        ("next_followup", "TEXT DEFAULT ''"),
-        ("customer_notes", "TEXT DEFAULT ''"),
-        ("last_interaction", "TEXT DEFAULT ''"),
-        ("lifetime_value", "REAL DEFAULT 0")
-    ]:
-        try:
-            c.execute(
-                f"ALTER TABLE contacts ADD COLUMN {col} {definition}"
-            )
-        except sqlite3.OperationalError:
-            pass
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS contacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, name TEXT NOT NULL, phone TEXT,
+            email TEXT, source TEXT, tags TEXT, opt_in INTEGER DEFAULT 0,
+            customer_type TEXT DEFAULT 'Lead',
+            followup_status TEXT DEFAULT 'Pending',
+            next_followup TEXT, customer_notes TEXT,
+            last_interaction TEXT, lifetime_value REAL DEFAULT 0,
+            created_at TEXT,
+            FOREIGN KEY(business_id) REFERENCES businesses(id)
+        )
+    """)
 
-    if not c.execute(
-        "SELECT id FROM businesses LIMIT 1"
-    ).fetchone():
-        c.execute("""
-            INSERT INTO businesses(
-                name, type, intro, price_info, created_at
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, contact_id INTEGER, phone TEXT,
+            message TEXT, direction TEXT DEFAULT 'Outbound',
+            status TEXT DEFAULT 'Logged', created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS campaigns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, name TEXT, message TEXT,
+            total_contacts INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'Draft', created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY, value TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_business_notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, note TEXT, category TEXT, created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_brain_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, insight TEXT, category TEXT,
+            priority TEXT DEFAULT 'Normal', created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS revenue_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, contact_id INTEGER,
+            description TEXT, amount REAL DEFAULT 0,
+            entry_type TEXT DEFAULT 'Income',
+            entry_date TEXT, created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS customer_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, contact_id INTEGER,
+            event_type TEXT, details TEXT, created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sales_leads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, contact_id INTEGER,
+            title TEXT, stage TEXT DEFAULT 'New',
+            expected_value REAL DEFAULT 0, notes TEXT,
+            created_at TEXT, updated_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS wa_api_config (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, phone_number_id TEXT,
+            waba_id TEXT, access_token TEXT,
+            api_version TEXT DEFAULT 'v22.0', updated_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS chatbot_knowledge (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, question TEXT, answer TEXT,
+            category TEXT, created_at TEXT
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS saas_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER, name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+            role TEXT DEFAULT 'Owner', active INTEGER DEFAULT 1,
+            created_at TEXT
+        )
+    """)
+
+    # Safe additive migrations
+    contact_columns = {
+        row["name"]
+        for row in cur.execute("PRAGMA table_info(contacts)").fetchall()
+    }
+
+    migrations = {
+        "customer_type": "TEXT DEFAULT 'Lead'",
+        "followup_status": "TEXT DEFAULT 'Pending'",
+        "next_followup": "TEXT",
+        "customer_notes": "TEXT",
+        "last_interaction": "TEXT",
+        "lifetime_value": "REAL DEFAULT 0"
+    }
+
+    for column, definition in migrations.items():
+        if column not in contact_columns:
+            cur.execute(
+                f"ALTER TABLE contacts ADD COLUMN {column} {definition}"
             )
-            VALUES(?,?,?,?,?)
+
+    business_count = cur.execute(
+        "SELECT COUNT(*) AS c FROM businesses"
+    ).fetchone()["c"]
+
+    if business_count == 0:
+        cur.execute("""
+            INSERT INTO businesses
+            (name, business_type, description, created_at)
+            VALUES (?, ?, ?, ?)
         """, (
             "CyberBridge Digital Solutions",
-            "Cybersecurity / IT",
-            "Welcome to our business. How can we help you?",
-            "Please contact us for the latest pricing.",
+            "Cyber Security",
+            "Bridging Technology, Security & Digital Trust",
             now()
         ))
 
-    c.commit()
-    c.close()
+    conn.commit()
+    conn.close()
 
 
-# IMPORTANT:
-# Initialize database during module import.
-# Render uses Gunicorn, so __main__ is not executed there.
-init_db()
-
+# ---------------------------------------------------------
+# BUSINESS HELPERS
+# ---------------------------------------------------------
 
 def business_options(selected=None):
-    c = db()
-    rows = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
+    conn = db()
+    rows = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
     ).fetchall()
-    c.close()
+    conn.close()
 
-    return "".join(
-        f'<option value="{r["id"]}" '
-        f'{"selected" if r["id"] == selected else ""}>'
-        f'{h(r["name"])}</option>'
-        for r in rows
-    )
+    output = ""
+    for row in rows:
+        selected_attr = (
+            "selected" if str(row["id"]) == str(selected) else ""
+        )
+        output += (
+            f'<option value="{row["id"]}" {selected_attr}>'
+            f'{esc(row["name"])}</option>'
+        )
+    return output
 
+
+def get_default_business_id():
+    conn = db()
+    row = conn.execute(
+        "SELECT id FROM businesses ORDER BY id LIMIT 1"
+    ).fetchone()
+    conn.close()
+    return row["id"] if row else None
+
+
+def log_event(business_id, contact_id, event_type, details):
+    conn = db()
+    conn.execute("""
+        INSERT INTO customer_events
+        (business_id, contact_id, event_type, details, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    """, (business_id, contact_id, event_type, details, now()))
+    conn.commit()
+    conn.close()
+
+
+# ---------------------------------------------------------
+# COMMON UI
+# ---------------------------------------------------------
 
 def layout(content):
-    return render_template_string("""
+    user = session.get("user")
+    user_label = (
+        f'{esc(user.get("name"))} ({esc(user.get("role"))})'
+        if user else "Not logged in"
+    )
+
+    nav = """
+    <a href="/">Dashboard</a>
+    <a href="/businesses">Businesses</a>
+    <a href="/contacts">Contacts / CRM</a>
+    <a href="/templates">Templates</a>
+    <a href="/campaigns">Campaigns</a>
+    <a href="/messages">Messages</a>
+    <a href="/import">Import Contacts</a>
+    <a href="/ai-brain/">AI Business Brain</a>
+    <a href="/customer-360">Customer 360</a>
+    <a href="/followup-intelligence">Follow-ups</a>
+    <a href="/revenue-analyzer">Revenue</a>
+    <a href="/growth-advisor">Growth Advisor</a>
+    <a href="/sales-pipeline">Sales Pipeline</a>
+    <a href="/whatsapp-live">WhatsApp Live</a>
+    <a href="/business-chatbot">Business Chatbot</a>
+    <a href="/reports-analytics">Reports</a>
+    <a href="/saas-accounts">SaaS Accounts</a>
+    <a href="/logout">Logout</a>
+    """
+
+    page = """
     <!doctype html>
     <html>
     <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>CyberBridge WA Suite V2</title>
-
-    <style>
-    body{
-        font-family:Arial,sans-serif;
-        background:#f2f5f9;
-        margin:0;
-        color:#172033
-    }
-    header{
-        background:#132a46;
-        color:white;
-        padding:18px 24px
-    }
-    nav{
-        background:white;
-        padding:12px 24px;
-        border-bottom:1px solid #ddd;
-        line-height:2.2
-    }
-    nav a{
-        margin-right:12px;
-        color:#135ca8;
-        text-decoration:none;
-        font-weight:bold
-    }
-    .wrap{
-        max-width:1150px;
-        margin:22px auto;
-        padding:0 15px
-    }
-    .card{
-        background:white;
-        padding:18px;
-        margin:12px 0;
-        border-radius:10px;
-        box-shadow:0 1px 5px #ddd
-    }
-    input,select,textarea{
-        padding:10px;
-        width:100%;
-        box-sizing:border-box;
-        margin:5px 0 12px;
-        border:1px solid #bbb;
-        border-radius:5px
-    }
-    textarea{min-height:90px}
-    button,.btn{
-        background:#1769aa;
-        color:white;
-        padding:10px 15px;
-        border:0;
-        border-radius:5px;
-        cursor:pointer
-    }
-    table{
-        border-collapse:collapse;
-        width:100%;
-        background:white;
-        overflow-wrap:anywhere
-    }
-    td,th{
-        border-bottom:1px solid #ddd;
-        padding:9px;
-        text-align:left
-    }
-    .grid{
-        display:grid;
-        grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
-        gap:12px
-    }
-    .alert{
-        padding:10px;
-        background:#fff2cc;
-        border-radius:6px
-    }
-    .insight{
-        padding:15px;
-        margin:10px 0;
-        border-radius:8px;
-        background:#f3f6fa;
-        border-left:5px solid #1769aa
-    }
-    .warning{border-left-color:#d97706}
-    .success{border-left-color:#16803c}
-    .metric{
-        font-size:27px;
-        font-weight:bold;
-        color:#1769aa
-    }
-    .muted{color:#667085}
-    .scroll{overflow-x:auto}
-    </style>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>CyberBridge WA Suite V2</title>
+      <style>
+        * { box-sizing: border-box; }
+        body {
+          margin: 0; background: #f3f6fb; color: #172033;
+          font-family: Arial, sans-serif;
+        }
+        header { background: #101d35; color: white; padding: 18px 24px; }
+        header h2 { margin: 0 0 5px; }
+        .sub { color: #c6d2e5; font-size: 13px; }
+        .user { float: right; font-size: 12px; color: #d9e4f5; }
+        nav {
+          background: #192b4b; padding: 12px 18px;
+          display: flex; flex-wrap: wrap; gap: 8px;
+        }
+        nav a {
+          color: white; text-decoration: none; padding: 8px 10px;
+          background: #263d63; border-radius: 6px; font-size: 12px;
+        }
+        nav a:hover { background: #385783; }
+        main { padding: 22px; max-width: 1500px; margin: auto; }
+        .card {
+          background: white; padding: 18px; border-radius: 12px;
+          margin-bottom: 18px; box-shadow: 0 2px 9px #17203310;
+          overflow-x: auto;
+        }
+        .grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fit,minmax(180px,1fr));
+          gap: 14px;
+        }
+        .metric {
+          background: white; padding: 18px; border-radius: 12px;
+          box-shadow: 0 2px 9px #17203310;
+        }
+        .metric strong {
+          display: block; font-size: 26px; margin-top: 8px;
+          color: #1456a0;
+        }
+        input, select, textarea {
+          width: 100%; padding: 10px; border: 1px solid #cbd5e1;
+          border-radius: 7px; margin: 5px 0 12px; background: white;
+        }
+        textarea { min-height: 90px; }
+        label { font-size: 13px; font-weight: bold; }
+        button, .btn {
+          display: inline-block; background: #1559a5; color: white;
+          border: 0; border-radius: 7px; padding: 10px 15px;
+          cursor: pointer; text-decoration: none;
+        }
+        button:hover, .btn:hover { background: #0d427d; }
+        table {
+          border-collapse: collapse; width: 100%; min-width: 650px;
+          font-size: 13px;
+        }
+        th, td {
+          border-bottom: 1px solid #e5eaf1; padding: 10px;
+          text-align: left;
+        }
+        th { background: #eef3f9; }
+        .muted { color: #64748b; font-size: 12px; }
+        .flash {
+          background: #fff4d6; border: 1px solid #f1d48b;
+          padding: 11px; border-radius: 7px; margin-bottom: 12px;
+        }
+        footer {
+          text-align: center; color: #64748b; padding: 22px;
+          font-size: 12px;
+        }
+        @media(max-width:700px) {
+          main { padding: 12px; }
+          header { padding: 15px; }
+          .user { float: none; display: block; margin-top: 8px; }
+        }
+      </style>
     </head>
-
     <body>
-    <header>
+      <header>
+        <span class="user">""" + user_label + """</span>
         <h2>CyberBridge WA Suite V2 + AI Business Brain</h2>
-        <div>Universal Business Automation • Marathi + English</div>
-    </header>
-
-    <nav>
-        <a href="/">Dashboard</a>
-        <a href="/businesses">Businesses</a>
-        <a href="/contacts">Contacts / CRM</a>
-        <a href="/customer-360">Customer 360</a>
-        <a href="/followup-intelligence">Follow-ups</a>
-        <a href="/messages">Message Log</a>
-        <a href="/campaigns">Campaigns</a>
-        <a href="/templates">Auto Reply</a>
-        <a href="/import">CSV Import</a>
-        <a href="/setup">WhatsApp Setup</a>
-        <a href="/ai-brain/">AI Brain</a>
-        <a href="/revenue-analyzer">Revenue Analyzer</a>
-        <a href="/growth-advisor">Growth Advisor</a>
-        <a href="/sales-pipeline">Sales Pipeline</a>
-        <a href="/whatsapp-live">WhatsApp Live API</a>
-        <a href="/business-chatbot">Chatbot</a>
-        <a href="/reports-analytics">Reports</a>
-        <a href="/saas-accounts">SaaS Accounts</a>
-    </nav>
-
-    <div class="wrap">
-        {% with msgs=get_flashed_messages() %}
-        {% if msgs %}
-        <div class="card alert">
-            {% for m in msgs %}
-            <p>{{m}}</p>
+        <div class="sub">Universal Business Automation • Marathi + English</div>
+      </header>
+      <nav>""" + nav + """
+      </nav>
+      <main>
+        {% with messages = get_flashed_messages() %}
+          {% if messages %}
+            {% for message in messages %}
+              <div class="flash">{{ message }}</div>
             {% endfor %}
-        </div>
-        {% endif %}
+          {% endif %}
         {% endwith %}
-
-        {{content|safe}}
-    </div>
+        """ + content + """
+      </main>
+      <footer>
+        CyberBridge Digital Solutions Pune • Bridging Technology, Security & Digital Trust
+      </footer>
     </body>
     </html>
-    """, content=content)
+    """
+    return render_template_string(page)
 
 
 def table(rows, cols):
     if not rows:
-        return "<p>No records yet.</p>"
+        return "<p class='muted'>No records available.</p>"
 
-    out = (
-        "<div class='scroll'><table><tr>"
-        + "".join(f"<th>{h(x)}</th>" for x in cols)
-        + "</tr>"
-    )
+    output = "<table><thead><tr>"
+    for col in cols:
+        output += f"<th>{esc(col)}</th>"
+    output += "</tr></thead><tbody>"
 
-    for r in rows:
-        out += "<tr>" + "".join(
-            f"<td>{h(str(r[x] or '')[:300])}</td>"
-            for x in cols
-        ) + "</tr>"
+    for row in rows:
+        output += "<tr>"
+        for col in cols:
+            try:
+                value = row[col]
+            except (KeyError, IndexError):
+                value = ""
+            output += f"<td>{esc(value)}</td>"
+        output += "</tr>"
 
-    return out + "</table></div>"
+    return output + "</tbody></table>"
 
+
+# ---------------------------------------------------------
+# DASHBOARD
+# ---------------------------------------------------------
 
 @app.route("/")
 def home():
-    c = db()
+    conn = db()
+    metrics = {}
 
-    vals = [
-        c.execute("SELECT COUNT(*) FROM businesses").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM contacts").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM contacts WHERE opt_in=1").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
-        c.execute("SELECT COUNT(*) FROM campaigns").fetchone()[0]
-    ]
+    queries = {
+        "Businesses": "SELECT COUNT(*) c FROM businesses",
+        "Contacts": "SELECT COUNT(*) c FROM contacts",
+        "WhatsApp Opt-in": "SELECT COUNT(*) c FROM contacts WHERE opt_in=1",
+        "Messages": "SELECT COUNT(*) c FROM messages",
+        "Campaigns": "SELECT COUNT(*) c FROM campaigns",
+        "Sales Leads": "SELECT COUNT(*) c FROM sales_leads"
+    }
 
-    recent = c.execute("""
-        SELECT created_at,kind,body,status
-        FROM messages
-        ORDER BY id DESC LIMIT 8
+    for label, query in queries.items():
+        metrics[label] = conn.execute(query).fetchone()["c"]
+
+    recent = conn.execute("""
+        SELECT phone, message, direction, status, created_at
+        FROM messages ORDER BY id DESC LIMIT 10
     """).fetchall()
-
-    c.close()
-
-    labels = [
-        "Businesses", "Contacts", "Opt-in Contacts",
-        "Message Logs", "Campaigns"
-    ]
+    conn.close()
 
     cards = "".join(
-        f'<div class="card"><div class="metric">{v}</div>{lab}</div>'
-        for v, lab in zip(vals, labels)
+        f'<div class="metric"><span class="muted">{esc(k)}</span>'
+        f'<strong>{v}</strong></div>'
+        for k, v in metrics.items()
     )
 
-    return layout(f"""
-    <h2>Dashboard</h2>
+    content = f"""
+    <h2>Business Dashboard</h2>
+    <p class="muted">Universal CRM, WhatsApp Automation, Sales Intelligence and Business Analytics.</p>
     <div class="grid">{cards}</div>
-
+    <div class="card"><h3>Recent Messages</h3>
+    {table(recent, ["phone", "message", "direction", "status", "created_at"])}</div>
     <div class="card">
-        <h3>Quick Start</h3>
-        <p>
-        1. Add Business Profiles
-        2. Add CRM contacts and consent
-        3. Create reply templates
-        4. Review follow-ups and reports.
-        </p>
-        <p class="alert">
-        Campaigns are demo-log only. Live WhatsApp sending requires
-        valid Meta Cloud API credentials, consent and approved
-        messaging policies.
-        </p>
+      <h3>Quick Actions</h3>
+      <a class="btn" href="/contacts">Add Contact</a>
+      <a class="btn" href="/campaigns">Create Campaign</a>
+      <a class="btn" href="/whatsapp-live">WhatsApp Setup</a>
+      <a class="btn" href="/ai-brain/">AI Business Brain</a>
     </div>
+    """
+    return layout(content)
 
-    <div class="card">
-        <h3>Recent Message Logs</h3>
-        {table(recent,['created_at','kind','body','status'])}
-    </div>
-    """)
 
+# ---------------------------------------------------------
+# BUSINESSES
+# ---------------------------------------------------------
 
 @app.route("/businesses", methods=["GET", "POST"])
 def businesses():
-    c = db()
+    conn = db()
 
     if request.method == "POST":
-        name = esc(request.form.get("name"))
+        data = {
+            "name": request.form.get("name", "").strip(),
+            "business_type": request.form.get("business_type", "General Business"),
+            "phone": request.form.get("phone", "").strip(),
+            "email": request.form.get("email", "").strip(),
+            "address": request.form.get("address", "").strip(),
+            "website": request.form.get("website", "").strip(),
+            "description": request.form.get("description", "").strip()
+        }
 
-        if name:
-            c.execute("""
-                INSERT INTO businesses(
-                    name,type,phone,email,intro,price_info,created_at
-                )
-                VALUES(?,?,?,?,?,?,?)
-            """, (
-                name,
-                esc(request.form.get("type")) or "Other",
-                esc(request.form.get("phone")),
-                esc(request.form.get("email")),
-                esc(request.form.get("intro")),
-                esc(request.form.get("price_info")),
-                now()
-            ))
-            c.commit()
-            flash("Business profile saved.")
-        else:
+        if not data["name"]:
             flash("Business name is required.")
+        else:
+            conn.execute("""
+                INSERT INTO businesses
+                (name, business_type, phone, email, address,
+                 website, description, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                data["name"], data["business_type"], data["phone"],
+                data["email"], data["address"], data["website"],
+                data["description"], now()
+            ))
+            conn.commit()
+            flash("Business profile added successfully.")
 
-    rows = c.execute(
-        "SELECT * FROM businesses ORDER BY id DESC"
-    ).fetchall()
+    rows = conn.execute("""
+        SELECT id, name, business_type, phone, email, website, created_at
+        FROM businesses ORDER BY id DESC
+    """).fetchall()
+    conn.close()
 
-    c.close()
-
-    opts = "".join(
-        f"<option>{h(t)}</option>" for t in BUSINESS_TYPES
+    options = "".join(
+        f'<option value="{esc(x)}">{esc(x)}</option>'
+        for x in BUSINESS_TYPES
     )
 
-    return layout(f"""
-    <h2>Business Profiles</h2>
-
-    <div class=card>
-    <form method=post>
-        <label>Name</label>
-        <input name=name required>
-
-        <label>Type</label>
-        <select name=type>{opts}</select>
-
-        <label>Phone</label>
-        <input name=phone>
-
-        <label>Email</label>
-        <input name=email>
-
-        <label>Welcome / Intro</label>
-        <textarea name=intro></textarea>
-
-        <label>Price / Service Info</label>
-        <textarea name=price_info></textarea>
-
-        <button>Save Business</button>
-    </form>
+    content = f"""
+    <h2>Business Management</h2>
+    <div class="card"><h3>Add Business Profile</h3>
+      <form method="post">
+        <label>Business Name</label><input name="name" required>
+        <label>Business Type</label><select name="business_type">{options}</select>
+        <label>Phone</label><input name="phone">
+        <label>Email</label><input name="email" type="email">
+        <label>Address</label><input name="address">
+        <label>Website</label><input name="website">
+        <label>Business Description</label><textarea name="description"></textarea>
+        <button type="submit">Save Business</button>
+      </form>
     </div>
+    <div class="card"><h3>Business Directory</h3>
+    {table(rows, ["id", "name", "business_type", "phone", "email", "website", "created_at"])}</div>
+    """
+    return layout(content)
 
-    <div class=card>
-        {table(rows,['id','name','type','phone','email'])}
-    </div>
-    """)
 
+# ---------------------------------------------------------
+# CONTACTS / CRM
+# ---------------------------------------------------------
 
 @app.route("/contacts", methods=["GET", "POST"])
 def contacts():
-    c = db()
+    conn = db()
 
     if request.method == "POST":
-        try:
-            c.execute("""
-                INSERT OR IGNORE INTO contacts(
-                    business_id,name,phone,email,source,tags,opt_in,created_at
-                )
-                VALUES(?,?,?,?,?,?,?,?)
+        business_id = request.form.get("business_id") or get_default_business_id()
+        name = request.form.get("name", "").strip()
+        phone = normalize_whatsapp_number(request.form.get("phone", ""))
+        email = request.form.get("email", "").strip()
+        source = request.form.get("source", "").strip()
+        tags = request.form.get("tags", "").strip()
+        opt_in = 1 if request.form.get("opt_in") == "on" else 0
+
+        if not name:
+            flash("Contact name is required.")
+        else:
+            conn.execute("""
+                INSERT INTO contacts
+                (business_id, name, phone, email, source, tags,
+                 opt_in, customer_type, followup_status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'Lead', 'Pending', ?)
             """, (
-                int(request.form["business_id"]),
-                esc(request.form["name"]),
-                esc(request.form["phone"]),
-                esc(request.form.get("email")),
-                esc(request.form.get("source")) or "Manual",
-                esc(request.form.get("tags")),
-                int(bool(request.form.get("opt_in"))),
-                now()
+                business_id, name, phone, email, source,
+                tags, opt_in, now()
             ))
+            conn.commit()
+            flash("Contact added successfully.")
 
-            c.commit()
-            flash("Contact saved (duplicate phone may be ignored).")
-
-        except (ValueError, sqlite3.Error) as e:
-            flash("Contact error: " + str(e))
-
-    rows = c.execute("""
-        SELECT contacts.*,businesses.name business
-        FROM contacts
-        LEFT JOIN businesses ON businesses.id=contacts.business_id
-        ORDER BY contacts.id DESC
+    rows = conn.execute("""
+        SELECT c.id, b.name AS business, c.name, c.phone,
+               c.email, c.source, c.tags, c.opt_in, c.customer_type,
+               c.followup_status, c.created_at
+        FROM contacts c LEFT JOIN businesses b ON b.id=c.business_id
+        ORDER BY c.id DESC LIMIT 500
     """).fetchall()
 
-    c.close()
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    conn.close()
 
-    return layout(f"""
+    options = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
+
+    content = f"""
     <h2>Contacts / CRM</h2>
-
-    <div class=card>
-    <form method=post>
-        <label>Business</label>
-        <select name=business_id required>{business_options()}</select>
-
-        <label>Name</label>
-        <input name=name required>
-
-        <label>WhatsApp phone (country code)</label>
-        <input name=phone required placeholder=919876543210>
-
-        <label>Email</label>
-        <input name=email>
-
-        <label>Source</label>
-        <select name=source>
-            <option>Manual</option>
-            <option>Website Enquiry</option>
-            <option>Phone Call</option>
-            <option>Walk-in</option>
-            <option>Referral</option>
-            <option>CSV Import</option>
-        </select>
-
-        <label>Tags</label>
-        <input name=tags>
-
-        <label>
-            <input type=checkbox name=opt_in value=1 style="width:auto">
-            Customer WhatsApp Consent recorded
-        </label>
-
-        <button>Save Contact</button>
-    </form>
+    <div class="card"><h3>Add New Contact</h3>
+      <form method="post">
+        <label>Business</label><select name="business_id">{options}</select>
+        <label>Customer Name</label><input name="name" required>
+        <label>WhatsApp Number</label><input name="phone" placeholder="10 digit mobile number">
+        <label>Email</label><input name="email" type="email">
+        <label>Lead Source</label><input name="source" placeholder="Website / Referral / Walk-in">
+        <label>Tags</label><input name="tags" placeholder="New, Interested, VIP">
+        <label><input type="checkbox" name="opt_in" style="width:auto">
+        Customer has provided WhatsApp opt-in consent</label>
+        <br><button type="submit">Save Contact</button>
+      </form>
     </div>
+    <div class="card"><h3>Contact Directory</h3>
+    {table(rows, ["id", "business", "name", "phone", "email", "source", "tags", "opt_in", "customer_type", "followup_status", "created_at"])}</div>
+    """
+    return layout(content)
 
-    <div class=card>
-        {table(rows,[
-            'id','business','name','phone','email','source','tags',
-            'opt_in','customer_type','followup_status'
-        ])}
-    </div>
-    """)
 
+# ---------------------------------------------------------
+# MESSAGE TEMPLATES
+# ---------------------------------------------------------
 
 @app.route("/templates", methods=["GET", "POST"])
 def templates():
-    c = db()
+    if request.method == "POST":
+        keyword = request.form.get("keyword", "").strip().lower()
+        message = request.form.get("message", "").strip()
+
+        if keyword and message:
+            save_setting("template_" + keyword, message)
+            flash("Template saved successfully.")
+        else:
+            flash("Keyword and message are required.")
+
+    conn = db()
+    rows = conn.execute("""
+        SELECT key, value FROM settings
+        WHERE key LIKE 'template_%' ORDER BY key
+    """).fetchall()
+    conn.close()
+
+    content = f"""
+    <h2>WhatsApp Message Templates</h2>
+    <div class="card"><form method="post">
+      <label>Keyword</label><input name="keyword" required>
+      <label>Template Message</label><textarea name="message" required></textarea>
+      <button type="submit">Save Template</button>
+    </form></div>
+    <div class="card"><h3>Saved Templates</h3>
+    {table(rows, ["key", "value"])}</div>
+    <div class="card"><a class="btn" href="/test-reply">Test Auto Reply</a></div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# TEST AUTO REPLY
+# ---------------------------------------------------------
+
+@app.route("/test-reply", methods=["GET", "POST"])
+def test_reply():
+    reply = ""
 
     if request.method == "POST":
-        k = esc(request.form.get("key")).lower()
+        incoming = request.form.get("message", "").strip()
+        keyword = incoming.lower()
 
-        if k:
-            c.execute(
-                "INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                (f"template_{k}", esc(request.form.get("body")))
-            )
-            c.commit()
-            flash("Template saved.")
+        conn = db()
+        templates_list = conn.execute("""
+            SELECT key, value FROM settings WHERE key LIKE 'template_%'
+        """).fetchall()
 
-    rows = c.execute("""
-        SELECT key,value FROM settings
-        WHERE key LIKE 'template_%'
-    """).fetchall()
+        for row in templates_list:
+            template_keyword = row["key"][9:].lower()
+            if template_keyword and template_keyword in keyword:
+                reply = row["value"]
+                break
 
-    c.close()
+        conn.close()
 
-    return layout(f"""
-    <h2>Auto Reply Templates</h2>
+        if not reply:
+            if any(x in keyword for x in ["hello", "hi", "नमस्कार", "हॅलो"]):
+                reply = get_setting(
+                    "template_greeting",
+                    "नमस्कार! CyberBridge शी संपर्क साधल्याबद्दल धन्यवाद."
+                )
+            elif any(x in keyword for x in ["price", "किंमत", "charges", "दर"]):
+                reply = get_setting(
+                    "template_price",
+                    "कृपया तुम्हाला कोणत्या सेवेसाठी किंमत हवी आहे ते कळवा."
+                )
+            else:
+                reply = get_setting(
+                    "template_default",
+                    "धन्यवाद! आमची टीम लवकरच तुमच्याशी संपर्क साधेल."
+                )
 
-    <div class=card>
-        <form method=post>
-            <label>Keyword</label>
-            <input name=key required>
+        business_id = get_default_business_id()
+        conn = db()
+        conn.execute("""
+            INSERT INTO messages
+            (business_id, phone, message, direction, status, created_at)
+            VALUES (?, '', ?, 'Inbound', 'Test', ?)
+        """, (business_id, incoming, now()))
+        conn.execute("""
+            INSERT INTO messages
+            (business_id, phone, message, direction, status, created_at)
+            VALUES (?, '', ?, 'Outbound', 'Test Reply', ?)
+        """, (business_id, reply, now()))
+        conn.commit()
+        conn.close()
 
-            <label>Reply</label>
-            <textarea name=body required></textarea>
-
-            <button>Save Template</button>
-        </form>
-
-        <h3>Test Reply</h3>
-        <form method=post action=/test-reply>
-            <input name=text required placeholder="Customer message">
-            <button>Test</button>
-        </form>
-    </div>
-
-    {table(rows,['key','value'])}
-    """)
+    content = f"""
+    <h2>Test Auto Reply</h2>
+    <div class="card"><form method="post">
+      <label>Customer Message</label><textarea name="message" required></textarea>
+      <button type="submit">Generate Reply</button>
+    </form></div>
+    <div class="card"><h3>Generated Reply</h3>
+    <p>{esc(reply) if reply else "Enter a message to test the reply engine."}</p></div>
+    """
+    return layout(content)
 
 
-@app.route("/test-reply", methods=["POST"])
-def test_reply():
-    incoming = esc(request.form.get("text")).lower()
-
-    c = db()
-
-    rows = c.execute("""
-        SELECT key,value FROM settings
-        WHERE key LIKE 'template_%'
-    """).fetchall()
-
-    reply = next(
-        (
-            r["value"] for r in rows
-            if r["key"][9:] and r["key"][9:] in incoming
-        ),
-        ""
-    )
-
-    if not reply:
-        b = c.execute("""
-            SELECT intro,price_info FROM businesses
-            ORDER BY id LIMIT 1
-        """).fetchone()
-
-        if any(x in incoming for x in ["price", "किंमत", "दर"]):
-            reply = b["price_info"] if b else "Please contact us for pricing."
-
-        elif any(x in incoming for x in [
-            "hello", "hi", "नमस्कार", "enquiry", "inquiry"
-        ]):
-            reply = b["intro"] if b else "Thank you for your enquiry."
-
-        else:
-            reply = "Thank you for contacting us. Our team will get back to you."
-
-    c.execute("""
-        INSERT INTO messages(kind,body,status,created_at)
-        VALUES(?,?,?,?)
-    """, ("Auto Reply Test", reply, "DEMO LOGGED", now()))
-
-    c.commit()
-    c.close()
-
-    return layout(f"""
-    <div class=card>
-        <h2>Reply Preview</h2>
-        <p><b>Incoming:</b> {h(incoming)}</p>
-        <pre>{h(reply)}</pre>
-        <p class=alert>Demo only; not sent to WhatsApp.</p>
-        <a href=/templates>Back</a>
-    </div>
-    """)
-
+# ---------------------------------------------------------
+# CAMPAIGNS - DEMO LOGGING ONLY
+# ---------------------------------------------------------
 
 @app.route("/campaigns", methods=["GET", "POST"])
 def campaigns():
-    c = db()
+    conn = db()
 
     if request.method == "POST":
-        bid = int(request.form["business_id"])
-        title = esc(request.form["title"])
-        body = esc(request.form["body"])
+        business_id = request.form.get("business_id") or get_default_business_id()
+        name = request.form.get("name", "").strip()
+        message = request.form.get("message", "").strip()
 
-        people = c.execute(
-            "SELECT id FROM contacts WHERE business_id=? AND opt_in=1",
-            (bid,)
-        ).fetchall()
+        if not name or not message:
+            flash("Campaign name and message are required.")
+        else:
+            recipients = conn.execute("""
+                SELECT id, phone FROM contacts
+                WHERE business_id=? AND opt_in=1 AND phone IS NOT NULL
+            """, (business_id,)).fetchall()
 
-        c.execute("""
-            INSERT INTO campaigns(
-                business_id,title,body,created_at,status
+            conn.execute("""
+                INSERT INTO campaigns
+                (business_id, name, message, total_contacts, status, created_at)
+                VALUES (?, ?, ?, ?, 'Demo Logged', ?)
+            """, (business_id, name, message, len(recipients), now()))
+
+            for recipient in recipients:
+                conn.execute("""
+                    INSERT INTO messages
+                    (business_id, contact_id, phone, message,
+                     direction, status, created_at)
+                    VALUES (?, ?, ?, ?, 'Outbound', 'Campaign Demo', ?)
+                """, (
+                    business_id, recipient["id"], recipient["phone"],
+                    message, now()
+                ))
+
+            conn.commit()
+            flash(
+                f"Campaign saved. {len(recipients)} opted-in contacts logged. "
+                "This is a demo log, not a live WhatsApp broadcast."
             )
-            VALUES(?,?,?,?,?)
-        """, (
-            bid, title, body, now(),
-            f"Demo logged to {len(people)} opted-in contacts"
-        ))
 
-        for p in people:
-            c.execute("""
-                INSERT INTO messages(
-                    business_id,contact_id,kind,body,status,created_at
-                )
-                VALUES(?,?,?,?,?,?)
-            """, (
-                bid, p["id"], title, body,
-                "DEMO LOGGED (not sent)", now()
-            ))
-
-        c.commit()
-        flash(f"Demo campaign logged for {len(people)} opted-in contacts.")
-
-    rows = c.execute("""
-        SELECT campaigns.*,businesses.name business
-        FROM campaigns
-        LEFT JOIN businesses ON businesses.id=campaigns.business_id
-        ORDER BY campaigns.id DESC
+    rows = conn.execute("""
+        SELECT c.id, b.name AS business, c.name, c.total_contacts,
+               c.status, c.created_at
+        FROM campaigns c LEFT JOIN businesses b ON b.id=c.business_id
+        ORDER BY c.id DESC
     """).fetchall()
 
-    c.close()
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    conn.close()
 
-    return layout(f"""
-    <h2>Campaigns</h2>
+    options = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
 
-    <div class=card>
-        <form method=post>
-            <label>Business</label>
-            <select name=business_id>{business_options()}</select>
-
-            <label>Campaign Title</label>
-            <input name=title required>
-
-            <label>Message</label>
-            <textarea name=body required></textarea>
-
-            <button>Run Demo Campaign</button>
-        </form>
-
-        <p class=alert>
-        Demo only. This page logs campaign records; it does not send messages.
-        </p>
+    content = f"""
+    <h2>Campaign Manager</h2>
+    <div class="card"><h3>Create Campaign</h3>
+      <form method="post">
+        <label>Business</label><select name="business_id">{options}</select>
+        <label>Campaign Name</label><input name="name" required>
+        <label>Campaign Message</label><textarea name="message" required></textarea>
+        <button type="submit">Save Campaign Demo</button>
+      </form>
+      <p class="muted">This module records campaign activity for opted-in contacts. It does not send live bulk WhatsApp messages.</p>
     </div>
+    <div class="card"><h3>Campaign History</h3>
+    {table(rows, ["id", "business", "name", "total_contacts", "status", "created_at"])}</div>
+    """
+    return layout(content)
 
-    {table(rows,['id','business','title','body','created_at','status'])}
-    """)
 
+# ---------------------------------------------------------
+# MESSAGE HISTORY
+# ---------------------------------------------------------
 
 @app.route("/messages")
 def messages():
-    c = db()
-
-    rows = c.execute("""
-        SELECT m.*,b.name business,co.name contact
-        FROM messages m
-        LEFT JOIN businesses b ON b.id=m.business_id
-        LEFT JOIN contacts co ON co.id=m.contact_id
-        ORDER BY m.id DESC
+    conn = db()
+    rows = conn.execute("""
+        SELECT m.id, b.name AS business, m.phone, m.message,
+               m.direction, m.status, m.created_at
+        FROM messages m LEFT JOIN businesses b ON b.id=m.business_id
+        ORDER BY m.id DESC LIMIT 500
     """).fetchall()
+    conn.close()
 
-    c.close()
+    content = f"""
+    <h2>Message History</h2>
+    <div class="card"><a class="btn" href="/export-messages">Export CSV</a></div>
+    <div class="card">{table(rows, ["id", "business", "phone", "message", "direction", "status", "created_at"])}</div>
+    """
+    return layout(content)
 
-    return layout(
-        "<h2>Message Log</h2>"
-        + table(rows,[
-            'id','business','contact','kind','body','status','created_at'
-        ])
-        + "<p><a href=/export-messages>Export CSV</a></p>"
-    )
 
+# ---------------------------------------------------------
+# CSV IMPORT
+# ---------------------------------------------------------
 
 @app.route("/import", methods=["GET", "POST"])
 def import_csv():
-    result = ""
+    imported = 0
+    errors = []
 
     if request.method == "POST":
-        f = request.files.get("file")
+        file = request.files.get("file")
+        business_id = request.form.get("business_id") or get_default_business_id()
 
-        try:
-            if not f:
-                raise ValueError("Choose a CSV file.")
+        if not file or not file.filename:
+            flash("Please select a CSV file.")
+        else:
+            conn = None
+            try:
+                stream = io.StringIO(
+                    file.stream.read().decode("utf-8-sig"),
+                    newline=None
+                )
+                reader = csv.DictReader(stream)
+                conn = db()
 
-            bid = int(request.form["business_id"])
+                for index, row in enumerate(reader, start=2):
+                    name = (row.get("name") or row.get("Name") or "").strip()
+                    phone = normalize_whatsapp_number(
+                        row.get("phone") or row.get("Phone") or ""
+                    )
+                    email = (row.get("email") or row.get("Email") or "").strip()
+                    source = (row.get("source") or row.get("Source") or "CSV Import").strip()
+                    tags = (row.get("tags") or row.get("Tags") or "").strip()
 
-            reader = csv.DictReader(
-                io.StringIO(f.stream.read().decode("utf-8-sig"))
-            )
+                    if not name:
+                        errors.append(f"Row {index}: missing name")
+                        continue
 
-            c = db()
-            count = 0
+                    opt_value = str(
+                        row.get("opt_in") or row.get("OptIn") or "0"
+                    ).strip().lower()
+                    opt_in = 1 if opt_value in (
+                        "1", "yes", "true", "y", "होय"
+                    ) else 0
 
-            for r in reader:
-                name = esc(r.get("name") or r.get("Name"))
-                phone = esc(r.get("phone") or r.get("Phone"))
-
-                if name and phone:
-                    opt = str(
-                        r.get("opt_in") or r.get("OptIn") or ""
-                    ).lower() in ("1", "yes", "true", "y")
-
-                    c.execute("""
-                        INSERT OR IGNORE INTO contacts(
-                            business_id,name,phone,email,source,
-                            tags,opt_in,created_at
-                        )
-                        VALUES(?,?,?,?,?,?,?,?)
+                    conn.execute("""
+                        INSERT INTO contacts
+                        (business_id, name, phone, email, source, tags,
+                         opt_in, customer_type, followup_status, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'Lead', 'Pending', ?)
                     """, (
-                        bid, name, phone,
-                        esc(r.get("email") or r.get("Email")),
-                        "CSV Import",
-                        esc(r.get("tags") or r.get("Tags")),
-                        int(opt), now()
+                        business_id, name, phone, email,
+                        source, tags, opt_in, now()
                     ))
+                    imported += 1
 
-                    count += 1
+                conn.commit()
+                flash(f"CSV import completed. Imported: {imported}")
 
-            c.commit()
-            c.close()
+            except Exception as exc:
+                if conn:
+                    conn.rollback()
+                flash("CSV import failed: " + str(exc))
+            finally:
+                if conn:
+                    conn.close()
 
-            result = f"Processed {count} valid rows."
+    conn = db()
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    conn.close()
 
-        except Exception as e:
-            result = "CSV error: " + str(e)
+    options = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
+    error_html = "".join(f"<li>{esc(error)}</li>" for error in errors)
 
-    return layout(f"""
-    <h2>Import Contacts CSV</h2>
-
-    <div class=card>
-        <p>Columns: name, phone, email, tags, opt_in</p>
-
-        <form method=post enctype=multipart/form-data>
-            <label>Business</label>
-            <select name=business_id>{business_options()}</select>
-
-            <label>CSV file</label>
-            <input type=file name=file accept=.csv required>
-
-            <button>Import</button>
-        </form>
-
-        <p>{h(result)}</p>
-        <a href=/sample.csv>Download sample CSV</a>
-    </div>
-    """)
+    content = f"""
+    <h2>Import Contacts from CSV</h2>
+    <div class="card"><form method="post" enctype="multipart/form-data">
+      <label>Business</label><select name="business_id">{options}</select>
+      <label>CSV File</label><input type="file" name="file" accept=".csv" required>
+      <button type="submit">Import Contacts</button>
+    </form>
+    <p class="muted">Supported columns: name, phone, email, source, tags, opt_in. Only import contacts who have actually consented to WhatsApp communication.</p>
+    <a class="btn" href="/sample.csv">Download Sample CSV</a></div>
+    <div class="card"><h3>Import Errors</h3><ul>{error_html}</ul></div>
+    """
+    return layout(content)
 
 
 @app.route("/sample.csv")
-def sample():
+def sample_csv():
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["name", "phone", "email", "source", "tags", "opt_in"])
+    writer.writerow([
+        "Sample Customer", "9876543210",
+        "customer@example.com", "Website", "New Lead", "no"
+    ])
     return Response(
-        "name,phone,email,tags,opt_in\n"
-        "Sample Customer,919876543210,sample@example.com,lead,yes\n",
+        output.getvalue(),
         mimetype="text/csv",
-        headers={
-            "Content-Disposition":
-            "attachment; filename=contacts_sample.csv"
-        }
+        headers={"Content-Disposition":
+                 "attachment; filename=cyberbridge_contacts_sample.csv"}
     )
 
+
+# ---------------------------------------------------------
+# CSV EXPORTS
+# ---------------------------------------------------------
 
 @app.route("/export-messages")
 def export_messages():
-    c = db()
-
-    rows = c.execute("""
-        SELECT created_at,kind,body,status
+    conn = db()
+    rows = conn.execute("""
+        SELECT id, business_id, contact_id, phone, message,
+               direction, status, created_at
         FROM messages ORDER BY id DESC
     """).fetchall()
+    conn.close()
 
-    c.close()
-
-    out = io.StringIO()
-    w = csv.writer(out)
-
-    w.writerow(["created_at", "kind", "body", "status"])
-    w.writerows([tuple(r) for r in rows])
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "id", "business_id", "contact_id", "phone",
+        "message", "direction", "status", "created_at"
+    ])
+    for row in rows:
+        writer.writerow([row[key] for key in row.keys()])
 
     return Response(
-        out.getvalue(),
+        output.getvalue(),
         mimetype="text/csv",
-        headers={
-            "Content-Disposition":
-            "attachment; filename=message_log.csv"
-        }
+        headers={"Content-Disposition":
+                 "attachment; filename=cyberbridge_messages.csv"}
     )
-
-
-@app.route("/setup")
-def setup():
-    return layout("""
-    <h2>WhatsApp Cloud API Setup</h2>
-
-    <div class=card>
-        <p>
-        Required: Meta Business Portfolio, WhatsApp Cloud API,
-        registered sender, Phone Number ID, access token,
-        HTTPS webhook, permissions and customer opt-in.
-        </p>
-
-        <p>
-        This app has a live text-send module, but webhook verification,
-        approved templates, token security and production access controls
-        require configuration and hardening.
-        </p>
-
-        <p><code>python -m pip install flask requests</code></p>
-        <p><code>python app.py</code></p>
-        <p>Open http://127.0.0.1:5000</p>
-    </div>
-    """)
-
-
-def ai_stats(c, bid):
-    result = {}
-
-    queries = {
-        "contacts": "SELECT COUNT(*) FROM contacts WHERE business_id=?",
-        "opt_in": "SELECT COUNT(*) FROM contacts WHERE business_id=? AND opt_in=1",
-        "messages": "SELECT COUNT(*) FROM messages WHERE business_id=?",
-        "campaigns": "SELECT COUNT(*) FROM campaigns WHERE business_id=?"
-    }
-
-    for key, query in queries.items():
-        result[key] = c.execute(query, (bid,)).fetchone()[0]
-
-    result["recent"] = c.execute("""
-        SELECT COUNT(*) FROM messages
-        WHERE business_id=? AND created_at>=?
-    """, (
-        bid,
-        (
-            datetime.datetime.now() -
-            datetime.timedelta(days=7)
-        ).strftime("%Y-%m-%d %H:%M:%S")
-    )).fetchone()[0]
-
-    return result
-
-
-def insight_list(s):
-    items = []
-
-    if not s["contacts"]:
-        items.append((
-            "warning",
-            "Customer Database Empty",
-            "ग्राहकांची माहिती CRM मध्ये जोडा."
-        ))
-
-    if s["contacts"] > s["opt_in"]:
-        items.append((
-            "warning",
-            "Consent Coverage",
-            f'{s["contacts"]-s["opt_in"]} contacts साठी marketing consent नोंद नाही.'
-        ))
-
-    if not s["opt_in"] and s["contacts"]:
-        items.append((
-            "warning",
-            "No Opt-in Contacts",
-            "Marketing messages आधी स्पष्ट consent नोंदवा."
-        ))
-
-    if not s["campaigns"]:
-        items.append((
-            "info",
-            "Campaign Opportunity",
-            "योग्य ग्राहकांसाठी लहान consent-based campaign तयार करा."
-        ))
-
-    if not s["messages"]:
-        items.append((
-            "info",
-            "Messaging Activity",
-            "Message logs उपलब्ध नाहीत."
-        ))
-
-    if not s["recent"] and s["messages"]:
-        items.append((
-            "warning",
-            "Low Recent Activity",
-            "गेल्या 7 दिवसांतील ग्राहक संपर्क तपासा."
-        ))
-
-    if s["recent"]:
-        items.append((
-            "success",
-            "Recent Activity",
-            f'गेल्या 7 दिवसांत {s["recent"]} message logs.'
-        ))
-
-    return items
-
-
-@app.route("/ai-brain/")
-def ai_dashboard():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name,type FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = request.args.get("business_id", type=int)
-
-    if not bs:
-        c.close()
-        return layout("<h2>AI Business Brain</h2><p>Add a business first.</p>")
-
-    if bid not in [b["id"] for b in bs]:
-        bid = bs[0]["id"]
-
-    s = ai_stats(c, bid)
-    c.close()
-
-    score = 20 * sum(
-        bool(s[k])
-        for k in ["contacts", "opt_in", "messages", "campaigns", "recent"]
-    )
-
-    ins = "".join(
-        f'<div class="insight {h(t)}">'
-        f'<h3>{h(title)}</h3><p>{h(d)}</p></div>'
-        for t, title, d in insight_list(s)
-    )
-
-    return layout(f"""
-    <h2>AI Business Brain</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>Analyze</button>
-        </form>
-
-        <p class=muted>
-        Rule-based intelligence using stored app records, not generative AI.
-        </p>
-    </div>
-
-    <div class=grid>
-        {''.join(
-            f'<div class=card><div class=metric>{s[k]}</div>{lab}</div>'
-            for k, lab in [
-                ('contacts','Contacts'),
-                ('opt_in','Opt-ins'),
-                ('messages','Message Logs'),
-                ('campaigns','Campaigns'),
-                ('recent','Last 7 Days')
-            ]
-        )}
-
-        <div class=card>
-            <div class=metric>{score}/100</div>
-            Activity Indicator
-        </div>
-    </div>
-
-    <div class=card>
-        <h2>Business Insights</h2>
-        {ins}
-    </div>
-    """)
-
-
-@app.route("/customer-360", methods=["GET", "POST"])
-def customer_360():
-    c = db()
-
-    if request.method == "POST":
-        cid = int(request.form.get("contact_id") or 0)
-        action = request.form.get("action", "profile")
-
-        row = c.execute(
-            "SELECT id,business_id FROM contacts WHERE id=?",
-            (cid,)
-        ).fetchone()
-
-        if not row:
-            c.close()
-            flash("Customer not found.")
-            return redirect(url_for("customer_360"))
-
-        bid = row["business_id"]
-
-        if action == "profile":
-            try:
-                ltv = max(
-                    0,
-                    float(request.form.get("lifetime_value") or 0)
-                )
-            except ValueError:
-                ltv = 0
-
-            c.execute("""
-                UPDATE contacts
-                SET customer_type=?,
-                    followup_status=?,
-                    next_followup=?,
-                    customer_notes=?,
-                    lifetime_value=?,
-                    last_interaction=?
-                WHERE id=?
-            """, (
-                esc(request.form.get("customer_type")) or "Regular",
-                esc(request.form.get("followup_status")) or "Pending",
-                esc(request.form.get("next_followup")),
-                esc(request.form.get("customer_notes")),
-                ltv,
-                esc(request.form.get("last_interaction")) or now(),
-                cid
-            ))
-
-            title = "Customer 360 profile updated"
-            detail = "Profile fields updated."
-
-        else:
-            title = esc(request.form.get("event_title"))
-            detail = esc(request.form.get("event_detail"))
-
-            if title:
-                c.execute("""
-                    INSERT INTO customer_events(
-                        business_id,contact_id,event_type,event_title,
-                        event_detail,event_date,created_at
-                    )
-                    VALUES(?,?,?,?,?,?,?)
-                """, (
-                    bid, cid,
-                    esc(request.form.get("event_type")) or "Note",
-                    title, detail,
-                    esc(request.form.get("event_date")) or now(),
-                    now()
-                ))
-
-            c.execute(
-                "UPDATE contacts SET last_interaction=? WHERE id=?",
-                (now(), cid)
-            )
-
-            title = title or "Interaction added"
-
-        c.execute("""
-            INSERT INTO customer_events(
-                business_id,contact_id,event_type,event_title,
-                event_detail,event_date,created_at
-            )
-            VALUES(?,?,?,?,?,?,?)
-        """, (
-            bid, cid, "Profile/History",
-            title, detail, now(), now()
-        ))
-
-        c.commit()
-        c.close()
-
-        flash("Customer record updated.")
-
-        return redirect(url_for(
-            "customer_360",
-            business_id=bid,
-            contact_id=cid
-        ))
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.args.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    cid = request.args.get("contact_id", type=int)
-
-    rows = c.execute("""
-        SELECT contacts.*,businesses.name business
-        FROM contacts
-        LEFT JOIN businesses ON businesses.id=contacts.business_id
-        WHERE contacts.business_id=?
-        ORDER BY contacts.name
-    """, (bid,)).fetchall() if bid else []
-
-    profile = next(
-        (r for r in rows if r["id"] == cid),
-        rows[0] if rows else None
-    )
-
-    events = c.execute("""
-        SELECT * FROM customer_events
-        WHERE contact_id=?
-        ORDER BY id DESC LIMIT 100
-    """, (profile["id"],)).fetchall() if profile else []
-
-    c.close()
-
-    directory = (
-        "<table><tr><th>Name</th><th>Phone</th>"
-        "<th>Category</th><th>Status</th><th>Next Date</th></tr>"
-        +
-        "".join(
-            f'<tr><td><a href="/customer-360?business_id={r["business_id"]}&contact_id={r["id"]}">{h(r["name"])}</a></td>'
-            f'<td>{h(r["phone"])}</td>'
-            f'<td>{h(r["customer_type"])}</td>'
-            f'<td>{h(r["followup_status"])}</td>'
-            f'<td>{h(r["next_followup"])}</td></tr>'
-            for r in rows
-        )
-        +
-        "</table>"
-    )
-
-    profile_html = ""
-
-    if profile:
-        p = profile
-
-        profile_html = f"""
-        <div class=card>
-            <h3>Customer Profile: {h(p['name'])}</h3>
-            <p>
-                {h(p['phone'])} • {h(p['email'])}
-                • Opt-in: {p['opt_in']}
-            </p>
-
-            <form method=post>
-                <input type=hidden name=action value=profile>
-                <input type=hidden name=contact_id value={p['id']}>
-
-                <label>Customer Category</label>
-                <select name=customer_type>
-                    {''.join(
-                        f'<option {"selected" if p["customer_type"]==x else ""}>{x}</option>'
-                        for x in ["New","Regular","VIP","Lead","Inactive"]
-                    )}
-                </select>
-
-                <label>Follow-up Status</label>
-                <select name=followup_status>
-                    {''.join(
-                        f'<option {"selected" if p["followup_status"]==x else ""}>{x}</option>'
-                        for x in [
-                            "Pending","Contacted","Interested",
-                            "Converted","Not Interested","No Response"
-                        ]
-                    )}
-                </select>
-
-                <label>Next Follow-up</label>
-                <input type=date name=next_followup
-                    value="{h(p['next_followup'])}">
-
-                <label>Lifetime Value ₹</label>
-                <input type=number min=0 step=.01
-                    name=lifetime_value value="{p['lifetime_value'] or 0}">
-
-                <label>Notes</label>
-                <textarea name=customer_notes>{h(p['customer_notes'])}</textarea>
-
-                <label>Last Interaction</label>
-                <input name=last_interaction
-                    value="{h(p['last_interaction'])}">
-
-                <button>Save Profile</button>
-            </form>
-        </div>
-
-        <div class=card>
-            <h3>Add Interaction</h3>
-
-            <form method=post>
-                <input type=hidden name=action value=event>
-                <input type=hidden name=contact_id value={p['id']}>
-
-                <label>Type</label>
-                <select name=event_type>
-                    {''.join(
-                        f'<option>{x}</option>'
-                        for x in [
-                            "Enquiry","Call","WhatsApp","Meeting",
-                            "Purchase","Payment","Complaint",
-                            "Follow-up","Note"
-                        ]
-                    )}
-                </select>
-
-                <label>Title</label>
-                <input name=event_title required>
-
-                <label>Details</label>
-                <textarea name=event_detail></textarea>
-
-                <label>Date</label>
-                <input name=event_date>
-
-                <button>Add Interaction</button>
-            </form>
-        </div>
-
-        <div class=card>
-            <h3>Timeline</h3>
-            {table(events,[
-                'event_date','event_type','event_title','event_detail'
-            ])}
-        </div>
-        """
-
-    return layout(
-        "<h2>Customer 360 CRM</h2>"
-        f"""
-        <div class=card>
-            <form>
-                <label>Business</label>
-                <select name=business_id>{business_options(bid)}</select>
-                <button>View</button>
-            </form>
-        </div>
-
-        <div class=card>{directory}</div>
-        {profile_html}
-        """
-    )
-
-
-@app.route("/followup-intelligence", methods=["GET", "POST"])
-def followup_intelligence():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.values.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    if request.method == "POST":
-        cid = int(request.form.get("contact_id") or 0)
-
-        row = c.execute(
-            "SELECT id,business_id,name FROM contacts WHERE id=?",
-            (cid,)
-        ).fetchone()
-
-        if row:
-            st = esc(request.form.get("followup_status")) or "Pending"
-            nd = esc(request.form.get("next_followup"))
-
-            c.execute("""
-                UPDATE contacts
-                SET followup_status=?,next_followup=?,last_interaction=?
-                WHERE id=?
-            """, (st, nd, now(), cid))
-
-            c.execute("""
-                INSERT INTO customer_events(
-                    business_id,contact_id,event_type,event_title,
-                    event_detail,event_date,created_at
-                )
-                VALUES(?,?,?,?,?,?,?)
-            """, (
-                row["business_id"], cid, "Follow-up",
-                "Follow-up updated",
-                f"Status {st}; date {nd}",
-                now(), now()
-            ))
-
-            c.commit()
-            flash("Follow-up updated.")
-
-        return redirect(url_for(
-            "followup_intelligence",
-            business_id=bid
-        ))
-
-    today = datetime.date.today().isoformat()
-
-    rows = c.execute("""
-        SELECT * FROM contacts
-        WHERE business_id=?
-        ORDER BY
-        CASE
-            WHEN next_followup < ? THEN 0
-            WHEN next_followup = ? THEN 1
-            ELSE 2
-        END,
-        next_followup,name
-    """, (bid, today, today)).fetchall() if bid else []
-
-    overdue = [
-        r for r in rows
-        if r["next_followup"]
-        and r["next_followup"] < today
-        and r["followup_status"] not in ("Converted", "Not Interested")
-    ]
-
-    due = [
-        r for r in rows
-        if r["next_followup"] == today
-        and r["followup_status"] not in ("Converted", "Not Interested")
-    ]
-
-    cards = "".join(
-        f"""
-        <div class=card>
-            <h3>{h(r['name'])} — {h(r['phone'])}</h3>
-
-            <p>
-                Status: {h(r['followup_status'])}
-                | Date: {h(r['next_followup'] or 'Not scheduled')}
-            </p>
-
-            <textarea readonly>{h(
-                'नमस्कार '+r['name']+
-                ', आपणास पुढील माहिती किंवा मदत हवी असल्यास कळवा.\\n\\n'
-                'Hello '+r['name']+
-                ', let us know if you need any further information or assistance.'
-            )}</textarea>
-
-            <form method=post>
-                <input type=hidden name=business_id value="{bid}">
-                <input type=hidden name=contact_id value="{r['id']}">
-
-                <label>Status</label>
-                <select name=followup_status>
-                    {''.join(
-                        f'<option {"selected" if r["followup_status"]==x else ""}>{x}</option>'
-                        for x in [
-                            "Pending","Contacted","Interested",
-                            "Converted","Not Interested","No Response"
-                        ]
-                    )}
-                </select>
-
-                <label>Next date</label>
-                <input type=date name=next_followup
-                    value="{h(r['next_followup'])}">
-
-                <button>Save</button>
-            </form>
-        </div>
-        """
-        for r in rows
-    )
-
-    c.close()
-
-    return layout(f"""
-    <h2>Follow-up Intelligence</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>View</button>
-        </form>
-    </div>
-
-    <div class=grid>
-        <div class=card>
-            <div class=metric>{len(rows)}</div>Customers
-        </div>
-        <div class=card>
-            <div class=metric>{len(overdue)}</div>Overdue
-        </div>
-        <div class=card>
-            <div class=metric>{len(due)}</div>Due Today
-        </div>
-    </div>
-
-    <p class=alert>
-        Draft suggestions only. Confirm consent before sending marketing messages.
-    </p>
-
-    {cards or '<div class=card>No contacts yet.</div>'}
-    """)
-
-
-@app.route("/revenue-analyzer", methods=["GET", "POST"])
-def revenue_analyzer():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.values.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    if request.method == "POST":
-        try:
-            b = int(request.form.get("business_id") or bid)
-            typ = esc(request.form.get("entry_type"))
-            amt = float(request.form.get("amount") or 0)
-            title = esc(request.form.get("title"))
-
-            if (
-                typ not in [
-                    "Revenue", "Payment Received", "Pending Payment",
-                    "Expense", "Lost Lead"
-                ]
-                or amt < 0
-                or not title
-            ):
-                raise ValueError("Invalid type, amount or title.")
-
-            c.execute("""
-                INSERT INTO revenue_entries(
-                    business_id,contact_id,entry_type,amount,title,
-                    due_date,entry_date,status,notes,created_at
-                )
-                VALUES(?,?,?,?,?,?,?,?,?,?)
-            """, (
-                b,
-                request.form.get("contact_id") or None,
-                typ, amt, title,
-                esc(request.form.get("due_date")),
-                esc(request.form.get("entry_date"))
-                or datetime.date.today().isoformat(),
-                esc(request.form.get("status")) or "Recorded",
-                esc(request.form.get("notes")),
-                now()
-            ))
-
-            c.commit()
-            flash("Financial record saved.")
-            c.close()
-
-            return redirect(url_for(
-                "revenue_analyzer",
-                business_id=b
-            ))
-
-        except (ValueError, sqlite3.Error) as e:
-            c.rollback()
-            flash("Could not save: " + str(e))
-
-    rows = c.execute("""
-        SELECT r.*,co.name customer
-        FROM revenue_entries r
-        LEFT JOIN contacts co ON co.id=r.contact_id
-        WHERE r.business_id=?
-        ORDER BY r.id DESC LIMIT 250
-    """, (bid,)).fetchall() if bid else []
-
-    rev = sum(
-        r["amount"] for r in rows
-        if r["entry_type"] in ("Revenue", "Payment Received")
-    )
-
-    pending = sum(
-        r["amount"] for r in rows
-        if r["entry_type"] == "Pending Payment"
-        and r["status"] not in ("Paid", "Closed")
-    )
-
-    exp = sum(
-        r["amount"] for r in rows
-        if r["entry_type"] == "Expense"
-    )
-
-    lost = sum(
-        1 for r in rows if r["entry_type"] == "Lost Lead"
-    )
-
-    cs = c.execute("""
-        SELECT id,name,phone FROM contacts
-        WHERE business_id=? ORDER BY name
-    """, (bid,)).fetchall() if bid else []
-
-    c.close()
-
-    opts = '<option value="">-- none --</option>' + "".join(
-        f'<option value="{x["id"]}">'
-        f'{h(x["name"])} ({h(x["phone"])})</option>'
-        for x in cs
-    )
-
-    rowhtml = "".join(
-        f'<tr><td>{h(r["entry_date"])}</td>'
-        f'<td>{h(r["entry_type"])}</td>'
-        f'<td>{h(r["title"])}</td>'
-        f'<td>₹{r["amount"]:,.2f}</td>'
-        f'<td>{h(r["customer"])}</td>'
-        f'<td>{h(r["status"])}</td>'
-        f'<td>{h(r["due_date"])}</td>'
-        f'<td>{h(r["notes"])}</td></tr>'
-        for r in rows
-    )
-
-    return layout(f"""
-    <h2>Revenue & Leakage Analyzer</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>View</button>
-        </form>
-    </div>
-
-    <div class=grid>
-        {''.join(
-            f'<div class=card><div class=metric>{v}</div>{lab}</div>'
-            for v, lab in [
-                (f"₹{rev:,.2f}", "Revenue / Payments"),
-                (f"₹{pending:,.2f}", "Pending"),
-                (f"₹{exp:,.2f}", "Expenses"),
-                (f"₹{rev-exp:,.2f}", "Revenue minus Expenses"),
-                (lost, "Lost Leads")
-            ]
-        )}
-    </div>
-
-    <div class=card>
-        <h3>Add Record</h3>
-
-        <form method=post>
-            <input type=hidden name=business_id value="{bid}">
-
-            <label>Type</label>
-            <select name=entry_type>
-                {''.join(
-                    f'<option>{x}</option>'
-                    for x in [
-                        "Revenue", "Payment Received",
-                        "Pending Payment", "Expense", "Lost Lead"
-                    ]
-                )}
-            </select>
-
-            <label>Amount ₹</label>
-            <input type=number min=0 step=.01
-                name=amount value=0 required>
-
-            <label>Title / Reason</label>
-            <input name=title required>
-
-            <label>Customer</label>
-            <select name=contact_id>{opts}</select>
-
-            <label>Date</label>
-            <input type=date name=entry_date
-                value="{datetime.date.today().isoformat()}">
-
-            <label>Due Date</label>
-            <input type=date name=due_date>
-
-            <label>Status</label>
-            <select name=status>
-                {''.join(
-                    f'<option>{x}</option>'
-                    for x in [
-                        "Recorded","Unpaid","Paid","Overdue","Closed","Lost"
-                    ]
-                )}
-            </select>
-
-            <label>Notes</label>
-            <textarea name=notes></textarea>
-
-            <button>Save Record</button>
-        </form>
-    </div>
-
-    <div class=card>
-        <h3>Ledger</h3>
-        <div class=scroll>
-            <table>
-                <tr>
-                    <th>Date</th><th>Type</th><th>Title</th>
-                    <th>Amount</th><th>Customer</th><th>Status</th>
-                    <th>Due</th><th>Notes</th>
-                </tr>
-                {rowhtml or '<tr><td colspan=8>No records yet.</td></tr>'}
-            </table>
-        </div>
-    </div>
-
-    <p class=alert>
-        Manual-entry summary only, not audited financials or bank synced data.
-    </p>
-    """)
-
-
-@app.route("/growth-advisor")
-def growth_advisor():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.args.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    s = {
-        "contacts": 0,
-        "opt": 0,
-        "messages": 0,
-        "campaigns": 0,
-        "revenue": 0,
-        "pending": 0,
-        "expenses": 0,
-        "lost": 0
-    }
-
-    if bid:
-        s["contacts"] = c.execute(
-            "SELECT COUNT(*) FROM contacts WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        s["opt"] = c.execute(
-            "SELECT COUNT(*) FROM contacts WHERE business_id=? AND opt_in=1",
-            (bid,)
-        ).fetchone()[0]
-
-        s["messages"] = c.execute(
-            "SELECT COUNT(*) FROM messages WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        s["campaigns"] = c.execute(
-            "SELECT COUNT(*) FROM campaigns WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        for k, q in [
-            (
-                "revenue",
-                "entry_type IN ('Revenue','Payment Received')"
-            ),
-            (
-                "pending",
-                "entry_type='Pending Payment' AND status IN ('Unpaid','Overdue')"
-            ),
-            (
-                "expenses",
-                "entry_type='Expense'"
-            )
-        ]:
-            s[k] = c.execute(
-                f"""
-                SELECT COALESCE(SUM(amount),0)
-                FROM revenue_entries
-                WHERE business_id=? AND {q}
-                """,
-                (bid,)
-            ).fetchone()[0]
-
-        s["lost"] = c.execute("""
-            SELECT COUNT(*) FROM revenue_entries
-            WHERE business_id=? AND entry_type='Lost Lead'
-        """, (bid,)).fetchone()[0]
-
-    c.close()
-
-    score = (
-        min(25, s["contacts"] * 5)
-        + min(20, s["opt"] * 5)
-        + min(20, s["messages"] * 2)
-        + min(15, s["campaigns"] * 5)
-        + (20 if s["revenue"] > 0 else 0)
-    )
-
-    advice = []
-
-    if not s["contacts"]:
-        advice.append((
-            "warning",
-            "Lead Generation",
-            "CRM मध्ये योग्य ग्राहक व leads नोंदवा."
-        ))
-
-    elif not s["opt"]:
-        advice.append((
-            "warning",
-            "Consent",
-            "Marketing messages आधी स्पष्ट consent नोंदवा."
-        ))
-
-    else:
-        advice.append((
-            "success",
-            "Customer Base",
-            f'{s["contacts"]} contacts, {s["opt"]} opted-in. Permission-based follow-up करा.'
-        ))
-
-    if not s["messages"]:
-        advice.append((
-            "warning",
-            "Engagement",
-            "Customer enquiries साठी योग्य follow-up नोंदवा."
-        ))
-
-    if not s["campaigns"]:
-        advice.append((
-            "warning",
-            "Campaign Planning",
-            "एक छोटा consent-based campaign plan करा."
-        ))
-
-    if s["pending"]:
-        advice.append((
-            "warning",
-            "Payment Collection",
-            f'₹{s["pending"]:,.2f} pending; due dates तपासा.'
-        ))
-
-    if s["lost"]:
-        advice.append((
-            "warning",
-            "Lost Leads",
-            f'{s["lost"]} lost leads ची कारणे तपासा.'
-        ))
-
-    advicehtml = "".join(
-        f'<div class="insight {t}"><h3>{h(a)}</h3><p>{h(b)}</p></div>'
-        for t, a, b in advice
-    )
-
-    return layout(f"""
-    <h2>AI Business Growth Advisor</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>Analyze</button>
-        </form>
-    </div>
-
-    <div class=grid>
-        {''.join(
-            f'<div class=card><div class=metric>{v}</div>{lab}</div>'
-            for v, lab in [
-                (score, 'Readiness Score'),
-                (s['contacts'], 'Contacts'),
-                (s['opt'], 'Opt-ins'),
-                (s['messages'], 'Messages'),
-                (s['campaigns'], 'Campaigns'),
-                (f'₹{s["revenue"]:,.2f}', 'Revenue'),
-                (f'₹{s["pending"]:,.2f}', 'Pending'),
-                (f'₹{s["expenses"]:,.2f}', 'Expenses'),
-                (s['lost'], 'Lost Leads')
-            ]
-        )}
-    </div>
-
-    <div class=card>
-        <h3>Growth Insights</h3>
-        {advicehtml}
-    </div>
-
-    <div class=card>
-        <h3>30-Day Action Plan</h3>
-        <ol>
-            <li>Week 1: Add qualified CRM leads and record consent accurately.</li>
-            <li>Week 2: Complete due follow-ups and schedule next actions.</li>
-            <li>Week 3: Run a consent-based campaign and measure replies.</li>
-            <li>Week 4: Review revenue, expenses and lost leads.</li>
-        </ol>
-    </div>
-
-    <p class=alert>
-        Heuristic score, not AI prediction or guaranteed profit.
-    </p>
-    """)
-
-
-@app.route("/sales-pipeline", methods=["GET", "POST"])
-def sales_pipeline():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.values.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    stages = [
-        "Lead", "Enquiry", "Proposal",
-        "Negotiation", "Won", "Lost"
-    ]
-
-    if request.method == "POST":
-        try:
-            if request.form.get("action") == "update":
-                c.execute("""
-                    UPDATE sales_leads
-                    SET stage=?,probability=?,lost_reason=?,
-                        next_action=?,due_date=?,updated_at=?
-                    WHERE id=? AND business_id=?
-                """, (
-                    esc(request.form.get("stage")),
-                    int(request.form.get("probability") or 10),
-                    esc(request.form.get("lost_reason")),
-                    esc(request.form.get("next_action")),
-                    esc(request.form.get("due_date")),
-                    now(),
-                    int(request.form["lead_id"]),
-                    bid
-                ))
-
-            else:
-                c.execute("""
-                    INSERT INTO sales_leads(
-                        business_id,contact_id,lead_title,stage,
-                        expected_value,probability,source,next_action,
-                        due_date,notes,created_at,updated_at
-                    )
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-                """, (
-                    bid,
-                    request.form.get("contact_id") or None,
-                    esc(request.form.get("lead_title")),
-                    esc(request.form.get("stage")) or "Lead",
-                    float(request.form.get("expected_value") or 0),
-                    int(request.form.get("probability") or 10),
-                    esc(request.form.get("source")) or "Manual",
-                    esc(request.form.get("next_action")),
-                    esc(request.form.get("due_date")),
-                    esc(request.form.get("notes")),
-                    now(),
-                    now()
-                ))
-
-            c.commit()
-            flash("Sales lead saved/updated.")
-            c.close()
-
-            return redirect(url_for(
-                "sales_pipeline",
-                business_id=bid
-            ))
-
-        except (ValueError, sqlite3.Error) as e:
-            c.rollback()
-            flash("Pipeline error: " + str(e))
-
-    contacts = c.execute("""
-        SELECT id,name,phone FROM contacts
-        WHERE business_id=? ORDER BY name
-    """, (bid,)).fetchall() if bid else []
-
-    leads = c.execute("""
-        SELECT l.*,co.name customer
-        FROM sales_leads l
-        LEFT JOIN contacts co ON co.id=l.contact_id
-        WHERE l.business_id=?
-        ORDER BY l.updated_at DESC
-    """, (bid,)).fetchall() if bid else []
-
-    c.close()
-
-    openval = sum(
-        x["expected_value"]
-        for x in leads
-        if x["stage"] not in ("Lost", "Won")
-    )
-
-    won = sum(
-        x["expected_value"]
-        for x in leads
-        if x["stage"] == "Won"
-    )
-
-    contopts = '<option value="">Unlinked</option>' + "".join(
-        f'<option value="{x["id"]}">'
-        f'{h(x["name"])} ({h(x["phone"])})</option>'
-        for x in contacts
-    )
-
-    rowhtml = "".join(
-        f"""
-        <tr>
-            <td>
-                {h(x["lead_title"])}<br>
-                {h(x["customer"] or "Unlinked")}
-            </td>
-
-            <td>₹{x["expected_value"]:,.2f}</td>
-
-            <td>
-                <form method=post>
-                    <input type=hidden name=action value=update>
-                    <input type=hidden name=business_id value="{bid}">
-                    <input type=hidden name=lead_id value="{x["id"]}">
-
-                    <select name=stage>
-                        {''.join(
-                            f'<option {"selected" if x["stage"]==st else ""}>{st}</option>'
-                            for st in stages
-                        )}
-                    </select>
-
-                    <label>Probability</label>
-                    <input type=number min=0 max=100
-                        name=probability value="{x["probability"]}">
-
-                    <label>Lost reason</label>
-                    <input name=lost_reason value="{h(x["lost_reason"])}">
-
-                    <label>Next action</label>
-                    <input name=next_action value="{h(x["next_action"])}">
-
-                    <label>Due</label>
-                    <input type=date name=due_date value="{h(x["due_date"])}">
-
-                    <button>Update</button>
-                </form>
-            </td>
-        </tr>
-        """
-        for x in leads
-    )
-
-    return layout(f"""
-    <h2>Sales Pipeline</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>View</button>
-        </form>
-
-        <p>
-            Total Leads: {len(leads)}
-            | Open Value: ₹{openval:,.2f}
-            | Won: ₹{won:,.2f}
-        </p>
-    </div>
-
-    <div class=card>
-        <h3>Add Opportunity</h3>
-
-        <form method=post>
-            <input type=hidden name=business_id value="{bid}">
-
-            <label>Lead title</label>
-            <input name=lead_title required>
-
-            <label>Contact</label>
-            <select name=contact_id>{contopts}</select>
-
-            <label>Stage</label>
-            <select name=stage>
-                {''.join(f'<option>{st}</option>' for st in stages)}
-            </select>
-
-            <label>Expected Value ₹</label>
-            <input type=number min=0 step=.01
-                name=expected_value value=0>
-
-            <label>Probability %</label>
-            <input type=number min=0 max=100
-                name=probability value=10>
-
-            <label>Source</label>
-            <input name=source value=Manual>
-
-            <label>Next Action</label>
-            <input name=next_action>
-
-            <label>Due</label>
-            <input type=date name=due_date>
-
-            <label>Notes</label>
-            <textarea name=notes></textarea>
-
-            <button>Save Lead</button>
-        </form>
-    </div>
-
-    <div class=card>
-        <h3>Pipeline Records</h3>
-
-        <table>
-            <tr>
-                <th>Lead</th>
-                <th>Value</th>
-                <th>Update Stage / Details</th>
-            </tr>
-
-            {rowhtml or '<tr><td colspan=3>No leads yet.</td></tr>'}
-        </table>
-    </div>
-    """)
-
-
-@app.route("/whatsapp-live", methods=["GET", "POST"])
-def whatsapp_live():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.values.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    cfg = c.execute(
-        "SELECT * FROM wa_api_config WHERE business_id=?",
-        (bid,)
-    ).fetchone() if bid else None
-
-    if request.method == "POST":
-        action = request.form.get("action")
-
-        if action == "save":
-            api_version = (
-                esc(request.form.get("api_version")) or "v25.0"
-            )
-
-            c.execute("""
-                INSERT INTO wa_api_config(
-                    business_id,phone_number_id,waba_id,
-                    access_token,api_version,
-                    webhook_verify_token,updated_at
-                )
-                VALUES(?,?,?,?,?,?,?)
-
-                ON CONFLICT(business_id) DO UPDATE SET
-                    phone_number_id=excluded.phone_number_id,
-                    waba_id=excluded.waba_id,
-                    access_token=excluded.access_token,
-                    api_version=excluded.api_version,
-                    webhook_verify_token=excluded.webhook_verify_token,
-                    updated_at=excluded.updated_at
-            """, (
-                bid,
-                esc(request.form.get("phone_number_id")),
-                esc(request.form.get("waba_id")),
-                esc(request.form.get("access_token")),
-                api_version,
-                esc(request.form.get("verify_token")),
-                now()
-            ))
-
-            c.commit()
-            c.close()
-
-            flash("API settings saved locally. Protect DB/token.")
-
-            return redirect(url_for(
-                "whatsapp_live",
-                business_id=bid
-            ))
-
-        if action == "send":
-            cid = int(request.form.get("contact_id") or 0)
-
-            contact = c.execute("""
-                SELECT * FROM contacts
-                WHERE id=? AND business_id=?
-            """, (cid, bid)).fetchone()
-
-            cfg = c.execute("""
-                SELECT * FROM wa_api_config
-                WHERE business_id=?
-            """, (bid,)).fetchone()
-
-            body = esc(request.form.get("body"))
-
-            if not contact or not contact["opt_in"]:
-                flash("Blocked: contact not found or opt-in not recorded.")
-
-            elif not cfg or not cfg["phone_number_id"] or not cfg["access_token"]:
-                flash("Configure Cloud API first.")
-
-            elif not body:
-                flash("Message body required.")
-
-            else:
-                try:
-                    import requests
-
-                    recipient = normalize_whatsapp_number(
-                        contact["phone"]
-                    )
-
-                    api_version = (
-                        esc(cfg["api_version"]) or "v25.0"
-                    )
-
-                    endpoint = (
-                        f"https://graph.facebook.com/"
-                        f"{api_version}/"
-                        f"{cfg['phone_number_id']}/messages"
-                    )
-
-                    payload = {
-                        "messaging_product": "whatsapp",
-                        "recipient_type": "individual",
-                        "to": recipient,
-                        "type": "text",
-                        "text": {
-                            "preview_url": False,
-                            "body": body
-                        }
-                    }
-
-                    resp = requests.post(
-                        endpoint,
-                        json=payload,
-                        headers={
-                            "Authorization":
-                            "Bearer " + cfg["access_token"]
-                        },
-                        timeout=20
-                    )
-
-                    status = "Accepted" if resp.ok else "Failed"
-
-                    c.execute("""
-                        INSERT INTO messages(
-                            business_id,contact_id,kind,body,status,created_at
-                        )
-                        VALUES(?,?,?,?,?,?)
-                    """, (
-                        bid, cid, "WhatsApp Cloud API",
-                        body, status, now()
-                    ))
-
-                    c.commit()
-
-                    flash(
-                        f"Sent to: +{recipient} | API status "
-                        f"{resp.status_code}: "
-                        + (
-                            "request accepted by Meta."
-                            if resp.ok else resp.text[:250]
-                        )
-                    )
-
-                except ValueError as e:
-                    flash("Phone number error: " + str(e))
-
-                except Exception as e:
-                    flash("API error: " + str(e)[:200])
-
-            c.close()
-
-            return redirect(url_for(
-                "whatsapp_live",
-                business_id=bid
-            ))
-
-    contacts = c.execute("""
-        SELECT id,name,phone,opt_in FROM contacts
-        WHERE business_id=? ORDER BY name
-    """, (bid,)).fetchall() if bid else []
-
-    c.close()
-
-    return layout(f"""
-    <h2>WhatsApp Cloud API Live</h2>
-
-    <p>
-        Real sending needs Meta setup, approved sender,
-        permissions and customer opt-in.
-        Test only with your own opted-in number.
-    </p>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>Choose</button>
-        </form>
-    </div>
-
-    <div class=card>
-        <h3>Credentials</h3>
-
-        <form method=post>
-            <input type=hidden name=business_id value="{bid}">
-            <input type=hidden name=action value=save>
-
-            <label>Phone Number ID</label>
-            <input name=phone_number_id
-                value="{h(cfg['phone_number_id'] if cfg else '')}" required>
-
-            <label>WABA ID</label>
-            <input name=waba_id
-                value="{h(cfg['waba_id'] if cfg else '')}">
-
-            <label>Graph API Version</label>
-            <input name=api_version
-                value="{h(cfg['api_version'] if cfg else 'v25.0')}">
-
-            <label>Access Token (stored in SQLite; protect this DB)</label>
-            <input type=password name=access_token
-                value="{h(cfg['access_token'] if cfg else '')}" required>
-
-            <label>Webhook Verify Token</label>
-            <input name=verify_token
-                value="{h(cfg['webhook_verify_token'] if cfg else '')}">
-
-            <button>Save Settings</button>
-        </form>
-    </div>
-
-    <div class=card>
-        <h3>Send Text Message</h3>
-
-        <form method=post>
-            <input type=hidden name=business_id value="{bid}">
-            <input type=hidden name=action value=send>
-
-            <label>Opt-in contact</label>
-            <select name=contact_id>
-                {''.join(
-                    f'<option value="{x["id"]}">'
-                    f'{h(x["name"])} • {h(x["phone"])} • '
-                    f'{"Opt-in" if x["opt_in"] else "No opt-in"}'
-                    f'</option>'
-                    for x in contacts
-                )}
-            </select>
-
-            <label>Message</label>
-            <textarea name=body maxlength=4000 required></textarea>
-
-            <button>Send via WhatsApp</button>
-        </form>
-    </div>
-
-    <p class=alert>
-        Production must use environment secrets, authenticated users,
-        CSRF protection and secure webhook verification.
-    </p>
-    """)
-
-
-@app.route("/business-chatbot", methods=["GET", "POST"])
-def business_chatbot():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.values.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    if request.method == "POST":
-        c.execute("""
-            INSERT INTO chatbot_knowledge(
-                business_id,keyword,answer,language,active,created_at
-            )
-            VALUES(?,?,?,?,1,?)
-        """, (
-            bid,
-            esc(request.form.get("keyword")).lower(),
-            esc(request.form.get("answer")),
-            esc(request.form.get("language")) or "Both",
-            now()
-        ))
-
-        c.commit()
-        c.close()
-
-        flash("Chatbot rule saved.")
-
-        return redirect(url_for(
-            "business_chatbot",
-            business_id=bid
-        ))
-
-    kb = c.execute("""
-        SELECT * FROM chatbot_knowledge
-        WHERE business_id=?
-        ORDER BY id DESC
-    """, (bid,)).fetchall() if bid else []
-
-    c.close()
-
-    q = esc(request.args.get("q")).lower()
-
-    match = next(
-        (
-            x for x in kb
-            if x["keyword"] and x["keyword"] in q
-        ),
-        None
-    )
-
-    return layout(f"""
-    <h2>Business Keyword Chatbot</h2>
-
-    <p>
-        Rule-based FAQ preview.
-        Incoming WhatsApp webhook automation is not connected.
-    </p>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>View</button>
-        </form>
-
-        <h3>Add FAQ Rule</h3>
-
-        <form method=post>
-            <input type=hidden name=business_id value="{bid}">
-
-            <label>Keyword</label>
-            <input name=keyword required>
-
-            <label>Reply</label>
-            <textarea name=answer required></textarea>
-
-            <label>Language</label>
-            <select name=language>
-                <option>Both</option>
-                <option>Marathi</option>
-                <option>English</option>
-            </select>
-
-            <button>Save Rule</button>
-        </form>
-
-        <h3>Preview</h3>
-
-        <form>
-            <input type=hidden name=business_id value="{bid}">
-            <input name=q placeholder="Type a keyword">
-            <button>Test Reply</button>
-        </form>
-
-        {
-            f'<p><b>Answer:</b> {h(match["answer"])}</p>'
-            if q and match
-            else (
-                '<p>No matching FAQ; route to human agent.</p>'
-                if q else ''
-            )
-        }
-    </div>
-
-    <div class=card>
-        <h3>Saved Rules</h3>
-        {table(kb,['keyword','answer','language','active'])}
-    </div>
-    """)
-
-
-@app.route("/reports-analytics")
-def reports_analytics():
-    c = db()
-
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    bid = (
-        request.args.get("business_id", type=int)
-        or (bs[0]["id"] if bs else None)
-    )
-
-    vals = {}
-
-    if bid:
-        vals["contacts"] = c.execute(
-            "SELECT COUNT(*) FROM contacts WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        vals["optins"] = c.execute(
-            "SELECT COALESCE(SUM(opt_in),0) FROM contacts WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        vals["messages"] = c.execute(
-            "SELECT COUNT(*) FROM messages WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        vals["campaigns"] = c.execute(
-            "SELECT COUNT(*) FROM campaigns WHERE business_id=?",
-            (bid,)
-        ).fetchone()[0]
-
-        vals["revenue"] = c.execute("""
-            SELECT COALESCE(SUM(amount),0)
-            FROM revenue_entries
-            WHERE business_id=?
-            AND entry_type IN ('Revenue','Payment Received')
-        """, (bid,)).fetchone()[0]
-
-        vals["pending"] = c.execute("""
-            SELECT COALESCE(SUM(amount),0)
-            FROM revenue_entries
-            WHERE business_id=?
-            AND entry_type='Pending Payment'
-            AND status NOT IN ('Paid','Closed')
-        """, (bid,)).fetchone()[0]
-
-        leads = c.execute("""
-            SELECT stage,COUNT(*) n,
-                   COALESCE(SUM(expected_value),0) val
-            FROM sales_leads
-            WHERE business_id=?
-            GROUP BY stage
-        """, (bid,)).fetchall()
-
-    else:
-        leads = []
-
-    c.close()
-
-    cards = "".join(
-        f'<div class=card><div class=metric>{v}</div>{lab}</div>'
-        for lab, v in vals.items()
-    )
-
-    return layout(f"""
-    <h2>Reports & Analytics</h2>
-
-    <div class=card>
-        <form>
-            <label>Business</label>
-            <select name=business_id>{business_options(bid)}</select>
-            <button>Refresh</button>
-        </form>
-    </div>
-
-    <div class=grid>{cards}</div>
-
-    <div class=card>
-        <h3>Pipeline by Stage</h3>
-        {table(leads,['stage','n','val'])}
-    </div>
-
-    <p>
-        <a href=/export-messages>Export messages CSV</a>
-        |
-        <a href=/export-revenue?business_id={bid}>Export revenue CSV</a>
-        |
-        Browser Print → Save as PDF
-    </p>
-    """)
 
 
 @app.route("/export-revenue")
 def export_revenue():
-    bid = request.args.get("business_id", type=int) or 1
+    conn = db()
+    rows = conn.execute("""
+        SELECT id, business_id, contact_id, description,
+               amount, entry_type, entry_date, created_at
+        FROM revenue_entries ORDER BY id DESC
+    """).fetchall()
+    conn.close()
 
-    c = db()
-
-    rows = c.execute("""
-        SELECT * FROM revenue_entries
-        WHERE business_id=?
-        ORDER BY entry_date DESC
-    """, (bid,)).fetchall()
-
-    c.close()
-
-    out = io.StringIO()
-    w = csv.writer(out)
-
-    w.writerow([
-        "id", "business_id", "contact_id", "entry_type",
-        "amount", "title", "due_date", "entry_date",
-        "status", "notes", "created_at"
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "id", "business_id", "contact_id", "description",
+        "amount", "entry_type", "entry_date", "created_at"
     ])
-
-    w.writerows([list(r) for r in rows])
+    for row in rows:
+        writer.writerow([row[key] for key in row.keys()])
 
     return Response(
-        out.getvalue(),
+        output.getvalue(),
         mimetype="text/csv",
-        headers={
-            "Content-Disposition":
-            "attachment; filename=revenue_report.csv"
-        }
+        headers={"Content-Disposition":
+                 "attachment; filename=cyberbridge_revenue.csv"}
     )
 
 
-@app.route("/saas-accounts", methods=["GET", "POST"])
-def saas_accounts():
-    c = db()
+# ---------------------------------------------------------
+# SETUP GUIDE
+# ---------------------------------------------------------
 
-    bs = c.execute(
-        "SELECT id,name FROM businesses ORDER BY name"
-    ).fetchall()
-
-    if request.method == "POST":
-        bid = int(request.form.get("business_id") or 0)
-        name = esc(request.form.get("full_name"))
-        email = esc(request.form.get("email")).lower()
-        pw = request.form.get("password") or ""
-
-        if len(pw) < 10:
-            flash("Password must be at least 10 characters.")
-
-        elif not c.execute(
-            "SELECT id FROM businesses WHERE id=?",
-            (bid,)
-        ).fetchone():
-            flash("Select a valid business.")
-
-        else:
-            try:
-                c.execute("""
-                    INSERT INTO saas_users(
-                        business_id,full_name,email,password_hash,
-                        role,active,created_at
-                    )
-                    VALUES(?,?,?,?,?,?,?)
-                """, (
-                    bid, name, email,
-                    generate_password_hash(pw),
-                    "Owner", 1, now()
-                ))
-
-                c.commit()
-
-                flash(
-                    "Owner account record created "
-                    "(login/authentication not implemented)."
-                )
-
-            except sqlite3.IntegrityError:
-                flash("Email already registered.")
-
-        c.close()
-
-        return redirect(url_for("saas_accounts"))
-
-    users = c.execute("""
-        SELECT u.id,u.full_name,u.email,u.role,u.active,
-               b.name business
-        FROM saas_users u
-        JOIN businesses b ON b.id=u.business_id
-        ORDER BY u.id DESC
-    """).fetchall()
-
-    c.close()
-
-    return layout(f"""
-    <h2>SaaS Accounts — Prototype</h2>
-
-    <p class=alert>
-        Creates account records only.
-        No login, session authorization or tenant isolation yet.
-        Do not expose publicly until production security is implemented.
-    </p>
-
-    <div class=card>
-        <form method=post>
-            <label>Business</label>
-            <select name=business_id required>{business_options()}</select>
-
-            <label>Owner Name</label>
-            <input name=full_name required>
-
-            <label>Email</label>
-            <input type=email name=email required>
-
-            <label>Password (10+ characters)</label>
-            <input type=password name=password minlength=10 required>
-
-            <button>Create Account</button>
-        </form>
+@app.route("/setup")
+def setup():
+    content = """
+    <h2>WhatsApp Cloud API Setup</h2>
+    <div class="card">
+      <h3>Meta Developer Configuration</h3>
+      <ol>
+        <li>Create or open your Meta Developer App.</li>
+        <li>Add the WhatsApp product.</li>
+        <li>Connect your WhatsApp Business Account.</li>
+        <li>Obtain the Phone Number ID.</li>
+        <li>Generate a secure access token.</li>
+        <li>Configure the credentials in WhatsApp Live settings.</li>
+      </ol>
+      <p>Never share your permanent access token publicly or commit it to GitHub. Use environment secrets for production credentials.</p>
+      <a class="btn" href="/whatsapp-live">Open WhatsApp Live Setup</a>
     </div>
+    """
+    return layout(content)
 
-    {table(users,['id','full_name','email','role','active','business'])}
-    """)
 
+# ---------------------------------------------------------
+# AI BUSINESS BRAIN
+# ---------------------------------------------------------
 
-@app.route("/health")
-def health():
+def ai_stats(business_id=None):
+    conn = db()
+
+    if business_id:
+        contacts = conn.execute(
+            "SELECT COUNT(*) c FROM contacts WHERE business_id=?",
+            (business_id,)
+        ).fetchone()["c"]
+        opted_in = conn.execute(
+            "SELECT COUNT(*) c FROM contacts WHERE business_id=? AND opt_in=1",
+            (business_id,)
+        ).fetchone()["c"]
+        revenue = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) total FROM revenue_entries WHERE business_id=? AND entry_type='Income'",
+            (business_id,)
+        ).fetchone()["total"]
+        expenses = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) total FROM revenue_entries WHERE business_id=? AND entry_type='Expense'",
+            (business_id,)
+        ).fetchone()["total"]
+        leads = conn.execute(
+            "SELECT COUNT(*) c FROM sales_leads WHERE business_id=?",
+            (business_id,)
+        ).fetchone()["c"]
+        pending = conn.execute(
+            "SELECT COUNT(*) c FROM contacts WHERE business_id=? AND followup_status='Pending'",
+            (business_id,)
+        ).fetchone()["c"]
+    else:
+        contacts = conn.execute("SELECT COUNT(*) c FROM contacts").fetchone()["c"]
+        opted_in = conn.execute("SELECT COUNT(*) c FROM contacts WHERE opt_in=1").fetchone()["c"]
+        revenue = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) total FROM revenue_entries WHERE entry_type='Income'"
+        ).fetchone()["total"]
+        expenses = conn.execute(
+            "SELECT COALESCE(SUM(amount),0) total FROM revenue_entries WHERE entry_type='Expense'"
+        ).fetchone()["total"]
+        leads = conn.execute("SELECT COUNT(*) c FROM sales_leads").fetchone()["c"]
+        pending = conn.execute(
+            "SELECT COUNT(*) c FROM contacts WHERE followup_status='Pending'"
+        ).fetchone()["c"]
+
+    conn.close()
+
     return {
-        "status": "ok",
-        "app": "CyberBridge WA Suite V2 + AI Business Brain",
-        "mode": "rule-based intelligence"
+        "contacts": contacts,
+        "opted_in": opted_in,
+        "revenue": float(revenue or 0),
+        "expenses": float(expenses or 0),
+        "profit": float(revenue or 0) - float(expenses or 0),
+        "leads": leads,
+        "pending_followups": pending
     }
 
 
-@app.route("/webhook", methods=["GET", "POST"])
-def webhook():
-    # Placeholder only.
-    # Meta verification/signature checks and event processing
-    # are not implemented yet.
+def insight_list(business_id=None):
+    stats = ai_stats(business_id)
+    insights = []
 
-    if request.method == "GET":
-        return (
-            "Webhook placeholder. Configure Meta verification "
-            "securely before production.",
-            200
-        )
+    if stats["contacts"] == 0:
+        insights.append({
+            "category": "CRM", "priority": "High",
+            "insight": "No contacts found. Start building your customer database."
+        })
 
-    return {
-        "received": True,
-        "note": "Webhook placeholder; not connected to Meta event processing."
-    }, 200
+    if stats["contacts"] > 0:
+        consent_ratio = stats["opted_in"] / stats["contacts"] * 100
+        if consent_ratio < 30:
+            insights.append({
+                "category": "WhatsApp", "priority": "Medium",
+                "insight": (
+                    f"Only {consent_ratio:.1f}% contacts have WhatsApp opt-in. "
+                    "Improve consent collection before sending campaigns."
+                )
+            })
+
+    if stats["pending_followups"] > 0:
+        insights.append({
+            "category": "Sales", "priority": "High",
+            "insight": (
+                f"{stats['pending_followups']} follow-ups are pending. "
+                "Contact interested customers."
+            )
+        })
+
+    if stats["leads"] == 0:
+        insights.append({
+            "category": "Growth", "priority": "Medium",
+            "insight": "Create sales leads to monitor your sales pipeline."
+        })
+
+    if stats["revenue"] == 0:
+        insights.append({
+            "category": "Finance", "priority": "Medium",
+            "insight": "No income entries found. Start recording business revenue."
+        })
+
+    if stats["profit"] < 0:
+        insights.append({
+            "category": "Finance", "priority": "High",
+            "insight": "Recorded expenses are higher than recorded income."
+        })
+
+    if not insights:
+        insights.append({
+            "category": "General", "priority": "Normal",
+            "insight": "Business data is available. Continue tracking sales and customer activity."
+        })
+
+    return insights
 
 
-if __name__ == "__main__":
-    # Safe to call again: tables already exist.
-    init_db()
+@app.route("/ai-brain/")
+def ai_dashboard():
+    stats = ai_stats()
+    insights = insight_list()
 
-    print(
-        "CyberBridge WA Suite V2 running at "
-        "http://127.0.0.1:5000"
+    conn = db()
+    existing = conn.execute(
+        "SELECT COUNT(*) c FROM ai_brain_logs"
+    ).fetchone()["c"]
+
+    if existing == 0:
+        for item in insights:
+            conn.execute("""
+                INSERT INTO ai_brain_logs
+                (business_id, insight, category, priority, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                None, item["insight"], item["category"],
+                item["priority"], now()
+            ))
+        conn.commit()
+
+    logs = conn.execute("""
+        SELECT category, insight, priority, created_at
+        FROM ai_brain_logs ORDER BY id DESC LIMIT 50
+    """).fetchall()
+    conn.close()
+
+    cards = "".join(
+        f'<div class="metric"><span class="muted">{esc(k.replace("_", " ").title())}</span>'
+        f'<strong>{v:,.2f}</strong></div>'
+        for k, v in stats.items()
     )
 
+    insight_html = "".join(
+        f'<div class="card"><b>{esc(x["category"])}</b>'
+        f'<span class="muted"> | Priority: {esc(x["priority"])}</span>'
+        f'<p>{esc(x["insight"])}</p></div>'
+        for x in insights
+    )
+
+    content = f"""
+    <h2>AI Business Brain</h2>
+    <p class="muted">Rule-based business intelligence and automated recommendations. This prototype does not claim to be a trained AI model.</p>
+    <div class="grid">{cards}</div>
+    <h3>Business Insights</h3>{insight_html}
+    <div class="card"><h3>Historical Insight Logs</h3>
+    {table(logs, ["category", "insight", "priority", "created_at"])}</div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# CUSTOMER 360
+# ---------------------------------------------------------
+
+@app.route("/customer-360", methods=["GET", "POST"])
+def customer_360():
+    conn = db()
+
+    if request.method == "POST":
+        contact_id = request.form.get("contact_id")
+        customer_type = request.form.get("customer_type", "Lead")
+        followup_status = request.form.get("followup_status", "Pending")
+        customer_notes = request.form.get("customer_notes", "").strip()
+
+        try:
+            lifetime_value = float(request.form.get("lifetime_value", "0") or 0)
+        except ValueError:
+            lifetime_value = 0
+
+        contact = conn.execute(
+            "SELECT business_id FROM contacts WHERE id=?",
+            (contact_id,)
+        ).fetchone()
+
+        if contact:
+            conn.execute("""
+                UPDATE contacts SET customer_type=?, followup_status=?,
+                customer_notes=?, lifetime_value=?, last_interaction=?
+                WHERE id=?
+            """, (
+                customer_type, followup_status, customer_notes,
+                lifetime_value, now(), contact_id
+            ))
+            conn.execute("""
+                INSERT INTO customer_events
+                (business_id, contact_id, event_type, details, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                contact["business_id"], contact_id,
+                "Profile Updated", customer_notes, now()
+            ))
+            conn.commit()
+            flash("Customer profile updated.")
+        else:
+            flash("Contact not found.")
+
+    contacts_list = conn.execute("""
+        SELECT id, name, phone, email, customer_type,
+               followup_status, lifetime_value, customer_notes
+        FROM contacts ORDER BY id DESC
+    """).fetchall()
+
+    events = conn.execute("""
+        SELECT e.id, c.name AS customer, e.event_type, e.details, e.created_at
+        FROM customer_events e LEFT JOIN contacts c ON c.id=e.contact_id
+        ORDER BY e.id DESC LIMIT 100
+    """).fetchall()
+    conn.close()
+
+    options = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])} - {esc(r["phone"])}</option>'
+        for r in contacts_list
+    )
+
+    content = f"""
+    <h2>Customer 360</h2>
+    <p class="muted">Customer profile, relationship status, lifetime value and activity history.</p>
+    <div class="card"><h3>Update Customer Profile</h3>
+      <form method="post">
+        <label>Select Customer</label><select name="contact_id" required>{options}</select>
+        <label>Customer Type</label>
+        <select name="customer_type">
+          <option>Lead</option><option>Prospect</option><option>Customer</option>
+          <option>VIP</option><option>Inactive</option>
+        </select>
+        <label>Follow-up Status</label>
+        <select name="followup_status">
+          <option>Pending</option><option>Contacted</option><option>Interested</option>
+          <option>Converted</option><option>Not Interested</option>
+        </select>
+        <label>Lifetime Value (₹)</label><input type="number" step="0.01" name="lifetime_value" value="0">
+        <label>Customer Notes</label><textarea name="customer_notes"></textarea>
+        <button type="submit">Update Profile</button>
+      </form>
+    </div>
+    <div class="card"><h3>Customer Directory</h3>
+    {table(contacts_list, ["id", "name", "phone", "email", "customer_type", "followup_status", "lifetime_value", "customer_notes"])}</div>
+    <div class="card"><h3>Customer Activity Timeline</h3>
+    {table(events, ["id", "customer", "event_type", "details", "created_at"])}</div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# FOLLOW-UP INTELLIGENCE
+# ---------------------------------------------------------
+
+@app.route("/followup-intelligence", methods=["GET", "POST"])
+def followup_intelligence():
+    conn = db()
+
+    if request.method == "POST":
+        contact_id = request.form.get("contact_id")
+        status = request.form.get("status", "Pending")
+        followup_date = request.form.get("next_followup", "").strip()
+        note = request.form.get("note", "").strip()
+
+        contact = conn.execute(
+            "SELECT business_id FROM contacts WHERE id=?",
+            (contact_id,)
+        ).fetchone()
+
+        if contact:
+            conn.execute("""
+                UPDATE contacts SET followup_status=?, next_followup=?,
+                last_interaction=? WHERE id=?
+            """, (status, followup_date, now(), contact_id))
+            conn.execute("""
+                INSERT INTO customer_events
+                (business_id, contact_id, event_type, details, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                contact["business_id"], contact_id,
+                "Follow-up Updated", note or status, now()
+            ))
+            conn.commit()
+            flash("Follow-up updated successfully.")
+        else:
+            flash("Contact not found.")
+
+    contacts_list = conn.execute(
+        "SELECT id, name, phone FROM contacts ORDER BY name"
+    ).fetchall()
+
+    followups = conn.execute("""
+        SELECT id, name, phone, followup_status, next_followup, last_interaction
+        FROM contacts
+        ORDER BY CASE WHEN next_followup IS NULL OR next_followup='' THEN 1 ELSE 0 END,
+        next_followup ASC
+    """).fetchall()
+    conn.close()
+
+    options = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])} ({esc(r["phone"])})</option>'
+        for r in contacts_list
+    )
+
+    content = f"""
+    <h2>Follow-up Intelligence</h2>
+    <div class="card"><h3>Schedule / Update Follow-up</h3>
+      <form method="post">
+        <label>Customer</label><select name="contact_id" required>{options}</select>
+        <label>Follow-up Status</label>
+        <select name="status">
+          <option>Pending</option><option>Contacted</option><option>Interested</option>
+          <option>Converted</option><option>Not Interested</option>
+        </select>
+        <label>Next Follow-up Date</label><input type="date" name="next_followup">
+        <label>Notes</label><textarea name="note"></textarea>
+        <button type="submit">Save Follow-up</button>
+      </form>
+    </div>
+    <div class="card"><h3>Follow-up Schedule</h3>
+    {table(followups, ["id", "name", "phone", "followup_status", "next_followup", "last_interaction"])}</div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# REVENUE ANALYZER
+# ---------------------------------------------------------
+
+@app.route("/revenue-analyzer", methods=["GET", "POST"])
+def revenue_analyzer():
+    conn = db()
+
+    if request.method == "POST":
+        business_id = request.form.get("business_id") or get_default_business_id()
+        contact_id = request.form.get("contact_id") or None
+        description = request.form.get("description", "").strip()
+        entry_type = request.form.get("entry_type", "Income")
+        entry_date = request.form.get("entry_date") or datetime.date.today().isoformat()
+
+        try:
+            amount = float(request.form.get("amount", "0"))
+        except ValueError:
+            amount = -1
+
+        if description and amount >= 0 and entry_type in ("Income", "Expense"):
+            conn.execute("""
+                INSERT INTO revenue_entries
+                (business_id, contact_id, description, amount,
+                 entry_type, entry_date, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                business_id, contact_id, description,
+                amount, entry_type, entry_date, now()
+            ))
+            conn.commit()
+            flash("Financial entry saved.")
+        else:
+            flash("Enter a valid description and amount.")
+
+    income = conn.execute("""
+        SELECT COALESCE(SUM(amount),0) total FROM revenue_entries
+        WHERE entry_type='Income'
+    """).fetchone()["total"]
+
+    expenses = conn.execute("""
+        SELECT COALESCE(SUM(amount),0) total FROM revenue_entries
+        WHERE entry_type='Expense'
+    """).fetchone()["total"]
+
+    entries = conn.execute("""
+        SELECT r.id, b.name AS business, r.description, r.amount,
+               r.entry_type, r.entry_date
+        FROM revenue_entries r LEFT JOIN businesses b ON b.id=r.business_id
+        ORDER BY r.id DESC LIMIT 300
+    """).fetchall()
+
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    contacts_list = conn.execute(
+        "SELECT id, name FROM contacts ORDER BY name"
+    ).fetchall()
+    conn.close()
+
+    business_select = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
+    contact_select = '<option value="">No linked contact</option>' + "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in contacts_list
+    )
+    profit = float(income or 0) - float(expenses or 0)
+
+    content = f"""
+    <h2>Revenue Analyzer</h2>
+    <div class="grid">
+      <div class="metric"><span class="muted">Total Income</span><strong>₹{float(income or 0):,.2f}</strong></div>
+      <div class="metric"><span class="muted">Total Expenses</span><strong>₹{float(expenses or 0):,.2f}</strong></div>
+      <div class="metric"><span class="muted">Net Balance</span><strong>₹{profit:,.2f}</strong></div>
+    </div>
+    <div class="card"><h3>Add Financial Entry</h3>
+      <form method="post">
+        <label>Business</label><select name="business_id">{business_select}</select>
+        <label>Linked Contact (Optional)</label><select name="contact_id">{contact_select}</select>
+        <label>Description</label><input name="description" required>
+        <label>Amount (₹)</label><input type="number" name="amount" step="0.01" min="0" required>
+        <label>Entry Type</label><select name="entry_type"><option>Income</option><option>Expense</option></select>
+        <label>Entry Date</label><input type="date" name="entry_date" value="{datetime.date.today().isoformat()}">
+        <button type="submit">Save Entry</button>
+      </form>
+    </div>
+    <div class="card"><h3>Financial Ledger</h3>
+    {table(entries, ["id", "business", "description", "amount", "entry_type", "entry_date"])}
+    <a class="btn" href="/export-revenue">Export Revenue CSV</a></div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# GROWTH ADVISOR
+# ---------------------------------------------------------
+
+@app.route("/growth-advisor")
+def growth_advisor():
+    stats = ai_stats()
+    score = 0
+    recommendations = []
+
+    checks = [
+        (stats["contacts"] >= 10, "Build a larger customer and prospect database."),
+        (stats["opted_in"] >= 5, "Collect WhatsApp consent from interested customers."),
+        (stats["leads"] >= 5, "Create and maintain a structured sales pipeline."),
+        (stats["revenue"] > 0, "Start recording business income and expenses."),
+        (stats["pending_followups"] == 0 and stats["contacts"] > 0,
+         "Review pending follow-ups and contact interested leads.")
+    ]
+
+    for passed, recommendation in checks:
+        if passed:
+            score += 20
+        else:
+            recommendations.append(recommendation)
+
+    if not recommendations:
+        recommendations.append(
+            "Continue monitoring customer retention, sales conversion and profitability."
+        )
+
+    rec_html = "".join(f"<li>{esc(x)}</li>" for x in recommendations)
+
+    content = f"""
+    <h2>Growth Advisor</h2>
+    <div class="card"><h3>Business Readiness Score</h3>
+    <strong style="font-size:42px;color:#1559a5">{score}/100</strong>
+    <p class="muted">This is a simple rule-based readiness indicator, not a financial or market valuation.</p></div>
+    <div class="card"><h3>Recommended Actions</h3><ol>{rec_html}</ol></div>
+    <div class="card"><h3>Business Metrics</h3>
+      <p>Total Contacts: {stats['contacts']}</p>
+      <p>WhatsApp Opt-in Contacts: {stats['opted_in']}</p>
+      <p>Sales Leads: {stats['leads']}</p>
+      <p>Revenue: ₹{stats['revenue']:,.2f}</p>
+      <p>Net Balance: ₹{stats['profit']:,.2f}</p>
+      <p>Pending Follow-ups: {stats['pending_followups']}</p>
+    </div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# SALES PIPELINE
+# ---------------------------------------------------------
+
+@app.route("/sales-pipeline", methods=["GET", "POST"])
+def sales_pipeline():
+    conn = db()
+
+    if request.method == "POST":
+        action = request.form.get("action", "add")
+
+        if action == "add":
+            business_id = request.form.get("business_id") or get_default_business_id()
+            contact_id = request.form.get("contact_id") or None
+            title = request.form.get("title", "").strip()
+            stage = request.form.get("stage", "New")
+            notes = request.form.get("notes", "").strip()
+
+            try:
+                expected_value = float(request.form.get("expected_value", "0") or 0)
+            except ValueError:
+                expected_value = 0
+
+            if title:
+                conn.execute("""
+                    INSERT INTO sales_leads
+                    (business_id, contact_id, title, stage, expected_value,
+                     notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    business_id, contact_id, title, stage,
+                    expected_value, notes, now(), now()
+                ))
+                conn.commit()
+                flash("Sales lead created.")
+
+        elif action == "update":
+            lead_id = request.form.get("lead_id")
+            stage = request.form.get("stage", "New")
+            conn.execute("""
+                UPDATE sales_leads SET stage=?, updated_at=? WHERE id=?
+            """, (stage, now(), lead_id))
+            conn.commit()
+            flash("Sales stage updated.")
+
+    leads = conn.execute("""
+        SELECT l.id, b.name AS business, c.name AS customer,
+               l.title, l.stage, l.expected_value, l.notes, l.created_at
+        FROM sales_leads l
+        LEFT JOIN businesses b ON b.id=l.business_id
+        LEFT JOIN contacts c ON c.id=l.contact_id
+        ORDER BY l.id DESC
+    """).fetchall()
+
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    contacts_list = conn.execute(
+        "SELECT id, name FROM contacts ORDER BY name"
+    ).fetchall()
+    conn.close()
+
+    business_select = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
+    contact_select = '<option value="">No linked contact</option>' + "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in contacts_list
+    )
+
+    stages = ["New", "Qualified", "Proposal", "Negotiation", "Won", "Lost"]
+    stage_options = "".join(
+        f'<option value="{esc(x)}">{esc(x)}</option>' for x in stages
+    )
+
+    update_forms = ""
+    for lead in leads:
+        options = "".join(
+            f'<option value="{esc(stage)}" {"selected" if stage == lead["stage"] else ""}>{esc(stage)}</option>'
+            for stage in stages
+        )
+        update_forms += f"""
+        <form method="post" style="display:flex;gap:8px;align-items:center">
+          <input type="hidden" name="action" value="update">
+          <input type="hidden" name="lead_id" value="{lead['id']}">
+          <select name="stage" style="margin:0">{options}</select>
+          <button type="submit">Update</button>
+        </form>
+        """
+
+    content = f"""
+    <h2>Sales Pipeline</h2>
+    <div class="card"><h3>Create Sales Lead</h3>
+      <form method="post">
+        <input type="hidden" name="action" value="add">
+        <label>Business</label><select name="business_id">{business_select}</select>
+        <label>Contact</label><select name="contact_id">{contact_select}</select>
+        <label>Opportunity Title</label><input name="title" required>
+        <label>Sales Stage</label><select name="stage">{stage_options}</select>
+        <label>Expected Value (₹)</label><input type="number" name="expected_value" step="0.01" min="0">
+        <label>Notes</label><textarea name="notes"></textarea>
+        <button type="submit">Create Lead</button>
+      </form>
+    </div>
+    <div class="card"><h3>Pipeline Records</h3>
+    {table(leads, ["id", "business", "customer", "title", "stage", "expected_value", "notes", "created_at"])}</div>
+    <div class="card"><h3>Update Lead Stages</h3>
+    {update_forms if update_forms else "<p>No leads available.</p>"}</div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# WHATSAPP LIVE - META CLOUD API
+# ---------------------------------------------------------
+
+@app.route("/whatsapp-live", methods=["GET", "POST"])
+def whatsapp_live():
+    import requests
+
+    conn = db()
+    business_id = get_default_business_id()
+
+    config = conn.execute("""
+        SELECT * FROM wa_api_config
+        WHERE business_id=? ORDER BY id DESC LIMIT 1
+    """, (business_id,)).fetchone()
+
+    if request.method == "POST":
+        action = request.form.get("action", "save_config")
+
+        if action == "save_config":
+            phone_number_id = request.form.get("phone_number_id", "").strip()
+            waba_id = request.form.get("waba_id", "").strip()
+            new_token = request.form.get("access_token", "").strip()
+            api_version = request.form.get("api_version", "v22.0").strip()
+
+            old_token = config["access_token"] if config else ""
+            access_token = new_token if new_token else old_token
+
+            if config:
+                conn.execute("""
+                    UPDATE wa_api_config
+                    SET phone_number_id=?, waba_id=?, access_token=?,
+                        api_version=?, updated_at=? WHERE id=?
+                """, (
+                    phone_number_id, waba_id, access_token,
+                    api_version, now(), config["id"]
+                ))
+            else:
+                conn.execute("""
+                    INSERT INTO wa_api_config
+                    (business_id, phone_number_id, waba_id,
+                     access_token, api_version, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    business_id, phone_number_id, waba_id,
+                    access_token, api_version, now()
+                ))
+
+            conn.commit()
+            flash("WhatsApp configuration saved.")
+
+        elif action == "send_message":
+            phone = normalize_whatsapp_number(request.form.get("phone", ""))
+            message = request.form.get("message", "").strip()
+
+            config = conn.execute("""
+                SELECT * FROM wa_api_config
+                WHERE business_id=? ORDER BY id DESC LIMIT 1
+            """, (business_id,)).fetchone()
+
+            if not config:
+                flash("Please save WhatsApp API configuration first.")
+            elif not config["access_token"] or not config["phone_number_id"]:
+                flash("WhatsApp access token and Phone Number ID are required.")
+            elif not phone or not message:
+                flash("Phone number and message are required.")
+            else:
+                version = config["api_version"] or "v22.0"
+                url = (
+                    f"https://graph.facebook.com/{version}/"
+                    f"{config['phone_number_id']}/messages"
+                )
+
+                headers = {
+                    "Authorization": f"Bearer {config['access_token']}",
+                    "Content-Type": "application/json"
+                }
+
+                payload = {
+                    "messaging_product": "whatsapp",
+                    "recipient_type": "individual",
+                    "to": phone,
+                    "type": "text",
+                    "text": {"preview_url": False, "body": message}
+                }
+
+                try:
+                    response = requests.post(
+                        url, headers=headers, json=payload, timeout=30
+                    )
+                    try:
+                        result = response.json()
+                    except ValueError:
+                        result = {"response": response.text}
+
+                    status = "Sent / Accepted" if response.status_code == 200 else "Failed"
+
+                    conn.execute("""
+                        INSERT INTO messages
+                        (business_id, phone, message, direction, status, created_at)
+                        VALUES (?, ?, ?, 'Outbound', ?, ?)
+                    """, (business_id, phone, message, status, now()))
+                    conn.commit()
+
+                    if response.status_code == 200:
+                        flash(
+                            f"Sent to: +{phone} | API status 200: "
+                            "request accepted by Meta."
+                        )
+                    else:
+                        flash(
+                            f"WhatsApp API Error {response.status_code}: "
+                            f"{str(result)[:500]}"
+                        )
+
+                except requests.RequestException as exc:
+                    flash("WhatsApp API connection failed: " + str(exc))
+
+    config = conn.execute("""
+        SELECT * FROM wa_api_config
+        WHERE business_id=? ORDER BY id DESC LIMIT 1
+    """, (business_id,)).fetchone()
+
+    phone_number_id = config["phone_number_id"] if config else ""
+    waba_id = config["waba_id"] if config else ""
+    api_version = config["api_version"] if config else "v22.0"
+    token_configured = bool(config and config["access_token"])
+    conn.close()
+
+    token_status = (
+        "Configured — hidden for security"
+        if token_configured else "Not configured"
+    )
+
+    content = f"""
+    <h2>WhatsApp Live Integration</h2>
+    <div class="card"><h3>Meta WhatsApp Cloud API Configuration</h3>
+      <p class="muted">Access tokens are never displayed after saving. Leave the token field blank to retain the existing token.</p>
+      <form method="post">
+        <input type="hidden" name="action" value="save_config">
+        <label>Phone Number ID</label><input name="phone_number_id" value="{esc(phone_number_id)}" required>
+        <label>WhatsApp Business Account ID</label><input name="waba_id" value="{esc(waba_id)}">
+        <label>Access Token</label><input type="password" name="access_token" autocomplete="new-password" placeholder="Leave blank to keep existing token">
+        <label>API Version</label><input name="api_version" value="{esc(api_version)}">
+        <p><b>Token status:</b> {esc(token_status)}</p>
+        <button type="submit">Save WhatsApp Configuration</button>
+      </form>
+    </div>
+    <div class="card"><h3>Send WhatsApp Message</h3>
+      <form method="post">
+        <input type="hidden" name="action" value="send_message">
+        <label>Customer WhatsApp Number</label><input name="phone" placeholder="9876543210" required>
+        <label>Message</label><textarea name="message" required></textarea>
+        <button type="submit">Send WhatsApp Message</button>
+      </form>
+      <p class="muted">Send only to recipients who have provided valid consent. WhatsApp template rules apply to business-initiated messages.</p>
+    </div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# BUSINESS CHATBOT - FIXED PREVIEW AND FAQ SAVE
+# ---------------------------------------------------------
+
+@app.route("/business-chatbot", methods=["GET", "POST"])
+def business_chatbot():
+    business_id = get_default_business_id()
+
+    if not business_id:
+        flash("Please create a business profile first.")
+        return redirect(url_for("businesses"))
+
+    # FIX: Preview action is handled BEFORE FAQ save logic.
+    if request.method == "POST":
+        action = request.form.get("action", "save_knowledge")
+
+        if action == "preview":
+            customer_question = request.form.get(
+                "customer_question", ""
+            ).strip()
+
+            if not customer_question:
+                flash("Please enter a customer question.")
+                return redirect(url_for("business_chatbot"))
+
+            conn = db()
+            knowledge = conn.execute("""
+                SELECT question, answer
+                FROM chatbot_knowledge
+                WHERE business_id=?
+                ORDER BY id DESC
+            """, (business_id,)).fetchall()
+            conn.close()
+
+            normalized_question = customer_question.lower().strip()
+            matched_answer = (
+                "माफ करा, या प्रश्नाचे उत्तर सध्या उपलब्ध नाही. "
+                "कृपया आमच्या टीमशी संपर्क साधा."
+            )
+
+            best_match = None
+            best_score = 0
+
+            for item in knowledge:
+                saved_question = item["question"].lower().strip()
+
+                if not saved_question:
+                    continue
+
+                if (
+                    saved_question in normalized_question
+                    or normalized_question in saved_question
+                ):
+                    best_match = item["answer"]
+                    break
+
+                # Basic word-overlap matching
+                customer_words = set(re.findall(r"\w+", normalized_question))
+                saved_words = set(re.findall(r"\w+", saved_question))
+                common_words = customer_words.intersection(saved_words)
+
+                if common_words:
+                    score = len(common_words) / max(len(saved_words), 1)
+                    if score > best_score:
+                        best_score = score
+                        best_match = item["answer"]
+
+            if best_match and best_score >= 0.3:
+                matched_answer = best_match
+            elif best_match and best_score == 0:
+                matched_answer = best_match
+
+            content = f"""
+            <h2>Business Chatbot</h2>
+            <div class="card">
+              <h3>Chatbot Preview Result</h3>
+              <p><b>Customer:</b> {esc(customer_question)}</p>
+              <p><b>Chatbot:</b> {esc(matched_answer)}</p>
+              <a class="btn" href="/business-chatbot">Back to Knowledge Base</a>
+            </div>
+            """
+            return layout(content)
+
+        # FAQ SAVE action
+        question = request.form.get("question", "").strip()
+        answer = request.form.get("answer", "").strip()
+        category = request.form.get("category", "General").strip()
+
+        if question and answer:
+            conn = db()
+            conn.execute("""
+                INSERT INTO chatbot_knowledge
+                (business_id, question, answer, category, created_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (business_id, question, answer, category, now()))
+            conn.commit()
+            conn.close()
+            flash("Chatbot knowledge saved successfully.")
+        else:
+            flash("Question and answer are required.")
+
+        return redirect(url_for("business_chatbot"))
+
+    conn = db()
+    knowledge = conn.execute("""
+        SELECT id, question, answer, category, created_at
+        FROM chatbot_knowledge
+        WHERE business_id=?
+        ORDER BY id DESC
+    """, (business_id,)).fetchall()
+    conn.close()
+
+    content = f"""
+    <h2>Business Chatbot Knowledge Base</h2>
+
+    <div class="card">
+      <h3>Add FAQ Knowledge</h3>
+      <form method="post">
+        <input type="hidden" name="action" value="save_knowledge">
+        <label>Question</label>
+        <input name="question" required>
+        <label>Answer</label>
+        <textarea name="answer" required></textarea>
+        <label>Category</label>
+        <input name="category" value="General">
+        <button type="submit">Save Knowledge</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h3>Test Chatbot</h3>
+      <form method="post">
+        <input type="hidden" name="action" value="preview">
+        <label>Customer Question</label>
+        <input name="customer_question" required>
+        <button type="submit">Preview Answer</button>
+      </form>
+    </div>
+
+    <div class="card">
+      <h3>Knowledge Records</h3>
+      {table(knowledge, ["id", "question", "answer", "category", "created_at"])}
+    </div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# REPORTS & ANALYTICS
+# ---------------------------------------------------------
+
+@app.route("/reports-analytics")
+def reports_analytics():
+    conn = db()
+
+    total_businesses = conn.execute(
+        "SELECT COUNT(*) c FROM businesses"
+    ).fetchone()["c"]
+    total_contacts = conn.execute(
+        "SELECT COUNT(*) c FROM contacts"
+    ).fetchone()["c"]
+    opted_contacts = conn.execute(
+        "SELECT COUNT(*) c FROM contacts WHERE opt_in=1"
+    ).fetchone()["c"]
+    total_messages = conn.execute(
+        "SELECT COUNT(*) c FROM messages"
+    ).fetchone()["c"]
+    total_campaigns = conn.execute(
+        "SELECT COUNT(*) c FROM campaigns"
+    ).fetchone()["c"]
+
+    income = conn.execute("""
+        SELECT COALESCE(SUM(amount),0) total
+        FROM revenue_entries WHERE entry_type='Income'
+    """).fetchone()["total"]
+    expenses = conn.execute("""
+        SELECT COALESCE(SUM(amount),0) total
+        FROM revenue_entries WHERE entry_type='Expense'
+    """).fetchone()["total"]
+
+    pipeline = conn.execute("""
+        SELECT stage, COUNT(*) total,
+               COALESCE(SUM(expected_value),0) expected_value
+        FROM sales_leads GROUP BY stage ORDER BY stage
+    """).fetchall()
+
+    monthly = conn.execute("""
+        SELECT substr(entry_date,1,7) AS month,
+               entry_type, SUM(amount) AS total
+        FROM revenue_entries
+        GROUP BY substr(entry_date,1,7), entry_type
+        ORDER BY month DESC LIMIT 24
+    """).fetchall()
+    conn.close()
+
+    profit = float(income or 0) - float(expenses or 0)
+
+    content = f"""
+    <h2>Reports & Analytics</h2>
+    <div class="grid">
+      <div class="metric"><span class="muted">Businesses</span><strong>{total_businesses}</strong></div>
+      <div class="metric"><span class="muted">Contacts</span><strong>{total_contacts}</strong></div>
+      <div class="metric"><span class="muted">WhatsApp Opt-in</span><strong>{opted_contacts}</strong></div>
+      <div class="metric"><span class="muted">Messages</span><strong>{total_messages}</strong></div>
+      <div class="metric"><span class="muted">Campaigns</span><strong>{total_campaigns}</strong></div>
+      <div class="metric"><span class="muted">Net Balance</span><strong>₹{profit:,.2f}</strong></div>
+    </div>
+    <div class="card"><h3>Sales Pipeline Report</h3>
+    {table(pipeline, ["stage", "total", "expected_value"])}</div>
+    <div class="card"><h3>Monthly Financial Report</h3>
+    {table(monthly, ["month", "entry_type", "total"])}</div>
+    <div class="card"><h3>Export Reports</h3>
+      <a class="btn" href="/export-messages">Export Messages</a>
+      <a class="btn" href="/export-revenue">Export Revenue</a>
+    </div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# SAAS ACCOUNT MANAGEMENT
+# ---------------------------------------------------------
+
+@app.route("/saas-accounts", methods=["GET", "POST"])
+def saas_accounts():
+    conn = db()
+
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        role = request.form.get("role", "Owner")
+        business_id = request.form.get("business_id") or None
+
+        allowed_roles = ["Owner", "Manager", "Staff"]
+
+        if role not in allowed_roles:
+            flash("Invalid account role.")
+        elif not name or not email or len(password) < 12:
+            flash("Name and email are required. Password must be at least 12 characters.")
+        else:
+            try:
+                conn.execute("""
+                    INSERT INTO saas_users
+                    (business_id, name, email, password_hash,
+                     role, active, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                """, (
+                    business_id, name, email,
+                    generate_password_hash(password), role, now()
+                ))
+                conn.commit()
+                flash(f"{role} account created successfully.")
+            except sqlite3.IntegrityError:
+                flash("This email address already exists.")
+
+    users = conn.execute("""
+        SELECT u.id, u.name, u.email, u.role, u.active,
+               b.name AS business, u.created_at
+        FROM saas_users u LEFT JOIN businesses b ON b.id=u.business_id
+        ORDER BY u.id DESC
+    """).fetchall()
+
+    businesses_list = conn.execute(
+        "SELECT id, name FROM businesses ORDER BY name"
+    ).fetchall()
+    conn.close()
+
+    business_select = "".join(
+        f'<option value="{r["id"]}">{esc(r["name"])}</option>'
+        for r in businesses_list
+    )
+
+    content = f"""
+    <h2>SaaS Account Management</h2>
+    <div class="card"><h3>Create Business User</h3>
+      <form method="post">
+        <label>Full Name</label><input name="name" required>
+        <label>Email</label><input type="email" name="email" required>
+        <label>Password (minimum 12 characters)</label><input type="password" name="password" minlength="12" required>
+        <label>Business</label><select name="business_id">{business_select}</select>
+        <label>Role</label><select name="role">
+          <option value="Owner">Owner</option>
+          <option value="Manager">Manager</option>
+          <option value="Staff">Staff</option>
+        </select>
+        <button type="submit">Create Account</button>
+      </form>
+    </div>
+    <div class="card"><h3>Registered SaaS Users</h3>
+    {table(users, ["id", "name", "email", "role", "active", "business", "created_at"])}</div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# AUTHENTICATION
+# ---------------------------------------------------------
+
+def current_user():
+    return session.get("user")
+
+
+def login_required(function):
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        if not current_user():
+            return redirect(url_for("login"))
+        return function(*args, **kwargs)
+    return wrapper
+
+
+def bootstrap_super_admin():
+    email = os.environ.get("SUPERADMIN_EMAIL", "").strip().lower()
+    password = os.environ.get("SUPERADMIN_PASSWORD", "")
+
+    if not email or not password:
+        print("WARNING: SUPERADMIN_EMAIL / SUPERADMIN_PASSWORD not configured.")
+        return
+
+    if len(password) < 12:
+        raise RuntimeError("SUPERADMIN_PASSWORD must be at least 12 characters.")
+
+    conn = db()
+    existing = conn.execute(
+        "SELECT id FROM saas_users WHERE email=?", (email,)
+    ).fetchone()
+
+    if existing:
+        conn.execute("""
+            UPDATE saas_users SET role='Super Admin', active=1 WHERE id=?
+        """, (existing["id"],))
+    else:
+        conn.execute("""
+            INSERT INTO saas_users
+            (business_id, name, email, password_hash, role, active, created_at)
+            VALUES (NULL, ?, ?, ?, 'Super Admin', 1, ?)
+        """, (
+            "Super Admin", email,
+            generate_password_hash(password), now()
+        ))
+
+    conn.commit()
+    conn.close()
+    print("Super Admin account initialized.")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if current_user():
+        if current_user().get("role") == "Super Admin":
+            return redirect(url_for("home"))
+        return redirect(url_for("portal"))
+
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+
+        conn = db()
+        user = conn.execute("""
+            SELECT id, business_id, name, email, password_hash, role, active
+            FROM saas_users WHERE email=?
+        """, (email,)).fetchone()
+        conn.close()
+
+        if (
+            user and user["active"] == 1
+            and check_password_hash(user["password_hash"], password)
+        ):
+            session.clear()
+            session.permanent = True
+            session["user"] = {
+                "id": user["id"],
+                "business_id": user["business_id"],
+                "name": user["name"],
+                "email": user["email"],
+                "role": user["role"]
+            }
+            flash("Login successful.")
+            if user["role"] == "Super Admin":
+                return redirect(url_for("home"))
+            return redirect(url_for("portal"))
+
+        flash("Invalid email or password, or account inactive.")
+
+    content = """
+    <h2>CyberBridge WA Suite Login</h2>
+    <div class="card" style="max-width:450px;margin:auto">
+      <h3>Secure Login</h3>
+      <form method="post">
+        <label>Email Address</label>
+        <input type="email" name="email" required autocomplete="username">
+        <label>Password</label>
+        <input type="password" name="password" required autocomplete="current-password">
+        <button type="submit">Login</button>
+      </form>
+      <p class="muted">Contact your administrator if you do not have an account.</p>
+    </div>
+    """
+    return layout(content)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    flash("You have been logged out.")
+    return redirect(url_for("login"))
+
+
+# ---------------------------------------------------------
+# BUSINESS USER PORTAL
+# ---------------------------------------------------------
+
+@app.route("/portal", methods=["GET", "POST"])
+@login_required
+def portal():
+    user = current_user()
+
+    if user["role"] == "Super Admin":
+        return redirect(url_for("home"))
+
+    business_id = user.get("business_id")
+    if not business_id:
+        abort(403)
+
+    conn = db()
+    business = conn.execute("""
+        SELECT id, name, business_type FROM businesses WHERE id=?
+    """, (business_id,)).fetchone()
+
+    if not business:
+        conn.close()
+        abort(403)
+
+    if request.method == "POST":
+        if user["role"] != "Owner":
+            conn.close()
+            abort(403)
+
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        role = request.form.get("role", "Staff")
+
+        if role not in ["Manager", "Staff"]:
+            flash("Owner can create Manager or Staff accounts only.")
+        elif not name or not email or len(password) < 12:
+            flash("Name, email and password (minimum 12 characters) are required.")
+        else:
+            try:
+                conn.execute("""
+                    INSERT INTO saas_users
+                    (business_id, name, email, password_hash,
+                     role, active, created_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                """, (
+                    business_id, name, email,
+                    generate_password_hash(password), role, now()
+                ))
+                conn.commit()
+                flash(f"{role} account created successfully.")
+            except sqlite3.IntegrityError:
+                flash("This email address already exists.")
+
+    metrics = {}
+    metrics["Contacts"] = conn.execute(
+        "SELECT COUNT(*) c FROM contacts WHERE business_id=?",
+        (business_id,)
+    ).fetchone()["c"]
+    metrics["Opt-in Contacts"] = conn.execute(
+        "SELECT COUNT(*) c FROM contacts WHERE business_id=? AND opt_in=1",
+        (business_id,)
+    ).fetchone()["c"]
+    metrics["Messages"] = conn.execute(
+        "SELECT COUNT(*) c FROM messages WHERE business_id=?",
+        (business_id,)
+    ).fetchone()["c"]
+    metrics["Sales Leads"] = conn.execute(
+        "SELECT COUNT(*) c FROM sales_leads WHERE business_id=?",
+        (business_id,)
+    ).fetchone()["c"]
+
+    contacts_list = conn.execute("""
+        SELECT id, name, phone, email, customer_type,
+               followup_status, created_at
+        FROM contacts WHERE business_id=?
+        ORDER BY id DESC LIMIT 100
+    """, (business_id,)).fetchall()
+
+    users = conn.execute("""
+        SELECT id, name, email, role, active, created_at
+        FROM saas_users WHERE business_id=? ORDER BY id DESC
+    """, (business_id,)).fetchall()
+    conn.close()
+
+    cards = "".join(
+        f'<div class="metric"><span class="muted">{esc(k)}</span><strong>{v}</strong></div>'
+        for k, v in metrics.items()
+    )
+
+    user_management = ""
+    if user["role"] == "Owner":
+        user_management = f"""
+        <div class="card"><h3>Create Manager / Staff Account</h3>
+          <form method="post">
+            <label>Name</label><input name="name" required>
+            <label>Email</label><input type="email" name="email" required>
+            <label>Password (minimum 12 characters)</label>
+            <input type="password" name="password" minlength="12" required>
+            <label>Role</label>
+            <select name="role"><option value="Manager">Manager</option><option value="Staff">Staff</option></select>
+            <button type="submit">Create User</button>
+          </form>
+        </div>
+        <div class="card"><h3>Team Members</h3>
+        {table(users, ["id", "name", "email", "role", "active", "created_at"])}</div>
+        """
+
+    content = f"""
+    <h2>Business Portal</h2>
+    <div class="card"><h3>{esc(business["name"])}</h3>
+      <p>Business Type: {esc(business["business_type"])}</p>
+      <p>Logged in as: {esc(user["name"])} ({esc(user["role"])})</p>
+    </div>
+    <div class="grid">{cards}</div>
+    <div class="card"><h3>Customer Directory</h3>
+    {table(contacts_list, ["id", "name", "phone", "email", "customer_type", "followup_status", "created_at"])}</div>
+    {user_management}
+    <div class="card"><a class="btn" href="/logout">Logout</a></div>
+    """
+    return layout(content)
+
+
+# ---------------------------------------------------------
+# CSRF PROTECTION
+# ---------------------------------------------------------
+
+def csrf_token():
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+@app.before_request
+def security_middleware():
+    endpoint = request.endpoint
+    csrf_token()
+
+    if request.method == "POST" and request.path != "/webhook":
+        submitted_token = request.form.get("_csrf_token", "")
+        saved_token = session.get("_csrf_token", "")
+
+        if (
+            not submitted_token or not saved_token
+            or not secrets.compare_digest(submitted_token, saved_token)
+        ):
+            abort(400, description="Invalid CSRF token. Refresh and try again.")
+
+    public_endpoints = {"login", "health", "webhook", "static"}
+
+    if endpoint in public_endpoints:
+        return None
+
+    user = current_user()
+    if not user:
+        return redirect(url_for("login"))
+
+    if user.get("role") != "Super Admin":
+        if endpoint not in {"portal", "logout"}:
+            abort(403)
+
+
+@app.after_request
+def inject_csrf_token(response):
+    content_type = response.headers.get("Content-Type", "")
+
+    if "text/html" not in content_type or response.status_code >= 400:
+        return response
+
+    try:
+        body = response.get_data(as_text=True)
+        token = csrf_token()
+
+        hidden_field = (
+            '<input type="hidden" name="_csrf_token" value="'
+            + html.escape(token, quote=True) + '">'
+        )
+
+        pattern = re.compile(
+            r'(<form\b[^>]*\bmethod\s*=\s*["\']?post["\']?[^>]*>)',
+            re.IGNORECASE
+        )
+
+        def add_token(match):
+            form_tag = match.group(1)
+            if "_csrf_token" in form_tag:
+                return form_tag
+            return form_tag + hidden_field
+
+        body = pattern.sub(add_token, body)
+        response.set_data(body)
+
+    except Exception:
+        app.logger.exception("CSRF form injection failed.")
+
+    return response
+
+
+# ---------------------------------------------------------
+# HEALTH CHECK
+# ---------------------------------------------------------
+
+@app.route("/health")
+def health():
+    try:
+        conn = db()
+        conn.execute("SELECT 1").fetchone()
+        conn.close()
+        return {
+            "status": "healthy",
+            "application": "CyberBridge WA Suite V2",
+            "database": "connected",
+            "timestamp": now()
+        }, 200
+    except Exception as exc:
+        app.logger.exception("Health check failed.")
+        return {"status": "unhealthy", "error": str(exc)}, 500
+
+
+# ---------------------------------------------------------
+# META WEBHOOK PLACEHOLDER
+# ---------------------------------------------------------
+
+@app.route("/webhook", methods=["GET", "POST"])
+def webhook():
+    if request.method == "GET":
+        verify_token = os.environ.get("WA_VERIFY_TOKEN", "")
+        mode = request.args.get("hub.mode")
+        token = request.args.get("hub.verify_token")
+        challenge = request.args.get("hub.challenge")
+
+        if (
+            mode == "subscribe" and verify_token
+            and secrets.compare_digest(token or "", verify_token)
+        ):
+            return Response(challenge or "", status=200)
+
+        return Response("Webhook verification failed", status=403)
+
+    # Placeholder only. Validate X-Hub-Signature-256 with Meta App Secret
+    # before processing webhook data in production.
+    return {"status": "received"}, 200
+
+
+# ---------------------------------------------------------
+# APPLICATION INITIALIZATION
+# ---------------------------------------------------------
+
+init_db()
+bootstrap_super_admin()
+
+
+# ---------------------------------------------------------
+# RUN APPLICATION
+# ---------------------------------------------------------
+
+if __name__ == "__main__":
+    print("CyberBridge WA Suite V2 starting...")
+    print("Local URL: http://127.0.0.1:5000")
+
     app.run(
-        host="127.0.0.1",
+        host="0.0.0.0",
         port=int(os.environ.get("PORT", "5000")),
         debug=False
     )
