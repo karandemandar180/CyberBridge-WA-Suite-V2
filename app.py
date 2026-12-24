@@ -783,43 +783,126 @@ def test_reply():
 
 @app.route("/campaigns", methods=["GET", "POST"])
 def campaigns():
+    import requests
+
     conn = db()
 
     if request.method == "POST":
         business_id = request.form.get("business_id") or get_default_business_id()
         name = request.form.get("name", "").strip()
-        message = request.form.get("message", "").strip()
+        template_name = request.form.get("template_name", "").strip()
+        template_language = request.form.get("template_language", "en_US").strip() or "en_US"
+        raw_params = request.form.get("template_params", "").strip()
+        params = [x.strip() for x in raw_params.splitlines() if x.strip()]
+        live_confirm = request.form.get("live_confirm") == "yes"
 
-        if not name or not message:
-            flash("Campaign name and message are required.")
+        if not name or not template_name:
+            flash("Campaign name and Meta-approved template name are required.")
+        elif not live_confirm:
+            flash("Tick the live-send confirmation checkbox before launching.")
         else:
+            config = conn.execute("""
+                SELECT * FROM wa_api_config
+                WHERE business_id=? ORDER BY id DESC LIMIT 1
+            """, (business_id,)).fetchone()
+
             recipients = conn.execute("""
-                SELECT id, phone FROM contacts
-                WHERE business_id=? AND opt_in=1 AND phone IS NOT NULL
+                SELECT id, name, phone FROM contacts
+                WHERE business_id=? AND opt_in=1 AND phone IS NOT NULL AND phone!=''
             """, (business_id,)).fetchall()
 
-            conn.execute("""
-                INSERT INTO campaigns
-                (business_id, name, message, total_contacts, status, created_at)
-                VALUES (?, ?, ?, ?, 'Demo Logged', ?)
-            """, (business_id, name, message, len(recipients), now()))
+            if not config or not config["access_token"] or not config["phone_number_id"]:
+                flash("Configure WhatsApp Cloud API for this Business in WhatsApp Live first.")
+            elif not recipients:
+                flash("No contacts with WhatsApp opt-in and phone number were found.")
+            else:
+                version = config["api_version"] or "v22.0"
+                api_url = f"https://graph.facebook.com/{version}/{config['phone_number_id']}/messages"
+                headers = {
+                    "Authorization": f"Bearer {config['access_token']}",
+                    "Content-Type": "application/json"
+                }
 
-            for recipient in recipients:
                 conn.execute("""
-                    INSERT INTO messages
-                    (business_id, contact_id, phone, message,
-                     direction, status, created_at)
-                    VALUES (?, ?, ?, ?, 'Outbound', 'Campaign Demo', ?)
-                """, (
-                    business_id, recipient["id"], recipient["phone"],
-                    message, now()
-                ))
+                    INSERT INTO campaigns
+                    (business_id, name, message, total_contacts, status, created_at)
+                    VALUES (?, ?, ?, ?, 'Sending', ?)
+                """, (business_id, name, f"Meta Template: {template_name} ({template_language})",
+                      len(recipients), now()))
+                campaign_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                conn.commit()
 
-            conn.commit()
-            flash(
-                f"Campaign saved. {len(recipients)} opted-in contacts logged. "
-                "This is a demo log, not a live WhatsApp broadcast."
-            )
+                accepted_count = 0
+                failed_count = 0
+                for recipient in recipients:
+                    phone = normalize_whatsapp_number(recipient["phone"])
+                    payload = {
+                        "messaging_product": "whatsapp",
+                        "recipient_type": "individual",
+                        "to": phone,
+                        "type": "template",
+                        "template": {
+                            "name": template_name,
+                            "language": {"code": template_language}
+                        }
+                    }
+                    if params:
+                        payload["template"]["components"] = [{
+                            "type": "body",
+                            "parameters": [{"type": "text", "text": value} for value in params]
+                        }]
+
+                    log_text = f"Campaign #{campaign_id} | Template: {template_name} | Language: {template_language}"
+                    try:
+                        response = requests.post(api_url, headers=headers, json=payload, timeout=30)
+                        try:
+                            api_result = response.json()
+                        except ValueError:
+                            api_result = {"response": response.text}
+
+                        meta_id = ""
+                        if response.status_code in (200, 201):
+                            messages_result = api_result.get("messages") or []
+                            if messages_result:
+                                meta_id = messages_result[0].get("id", "")
+                            status = "Accepted - awaiting webhook"
+                            accepted_count += 1
+                        else:
+                            status = "Failed: " + str(api_result)[:300]
+                            failed_count += 1
+
+                        conn.execute("""
+                            INSERT INTO messages
+                            (business_id, contact_id, phone, message, direction, status,
+                             created_at, meta_message_id, template_name, template_language,
+                             api_response, updated_at)
+                            VALUES (?, ?, ?, ?, 'Outbound', ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            business_id, recipient["id"], phone, log_text, status, now(),
+                            meta_id, template_name, template_language,
+                            json.dumps(api_result, ensure_ascii=False)[:4000], now()
+                        ))
+                        conn.commit()
+                    except requests.RequestException as exc:
+                        failed_count += 1
+                        conn.execute("""
+                            INSERT INTO messages
+                            (business_id, contact_id, phone, message, direction, status, created_at,
+                             template_name, template_language, api_response, updated_at)
+                            VALUES (?, ?, ?, ?, 'Outbound', 'Connection Failed', ?, ?, ?, ?, ?)
+                        """, (
+                            business_id, recipient["id"], phone, log_text, now(),
+                            template_name, template_language, str(exc)[:1000], now()
+                        ))
+                        conn.commit()
+
+                final_status = "Completed" if failed_count == 0 else "Completed with errors"
+                conn.execute("UPDATE campaigns SET status=? WHERE id=?", (final_status, campaign_id))
+                conn.commit()
+                flash(
+                    f"Campaign #{campaign_id}: Meta accepted {accepted_count} messages; "
+                    f"{failed_count} failed. Delivery/read status is updated by webhook."
+                )
 
     rows = conn.execute("""
         SELECT c.id, b.name AS business, c.name, c.total_contacts,
@@ -839,15 +922,19 @@ def campaigns():
     )
 
     content = f"""
-    <h2>Campaign Manager</h2>
-    <div class="card"><h3>Create Campaign</h3>
+    <h2>Campaign Manager — Live Template Messaging</h2>
+    <div class="card"><h3>Create & Send Campaign</h3>
+      <p class="muted">Sends a Meta-approved WhatsApp template to contacts marked as opted-in for the selected business. This action sends real messages and may incur Meta charges. Confirm the template name, language and parameter order in WhatsApp Manager first. Do not send unsolicited messages.</p>
       <form method="post">
-        <label>Business</label><select name="business_id">{options}</select>
+        <label>Business</label><select name="business_id" required>{options}</select>
         <label>Campaign Name</label><input name="name" required>
-        <label>Campaign Message</label><textarea name="message" required></textarea>
-        <button type="submit">Save Campaign Demo</button>
+        <label>Exact Meta-approved Template Name</label><input name="template_name" required>
+        <label>Template Language Code</label><input name="template_language" value="en_US" required>
+        <label>Body Parameters (one value per line, in approved template order)</label><textarea name="template_params"></textarea>
+        <label><input type="checkbox" name="live_confirm" value="yes" style="width:auto" required>
+          I confirm this is an approved template and recipients have opted in. Send live messages now.</label>
+        <br><button type="submit">Launch Live Campaign</button>
       </form>
-      <p class="muted">This module records campaign activity for opted-in contacts. It does not send live bulk WhatsApp messages.</p>
     </div>
     <div class="card"><h3>Campaign History</h3>
     {table(rows, ["id", "business", "name", "total_contacts", "status", "created_at"])}</div>
