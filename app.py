@@ -11,6 +11,8 @@ import json
 import html
 import secrets
 import re
+import hashlib
+import hmac
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -216,6 +218,24 @@ def init_db():
             created_at TEXT
         )
     """)
+
+    # Safe additive migrations for existing message records (preserves old data)
+    message_columns = {
+        row["name"]
+        for row in cur.execute("PRAGMA table_info(messages)").fetchall()
+    }
+    message_migrations = {
+        "meta_message_id": "TEXT",
+        "template_name": "TEXT",
+        "template_language": "TEXT",
+        "api_response": "TEXT",
+        "updated_at": "TEXT"
+    }
+    for column, definition in message_migrations.items():
+        if column not in message_columns:
+            cur.execute(
+                f"ALTER TABLE messages ADD COLUMN {column} {definition}"
+            )
 
     # Safe additive migrations
     contact_columns = {
@@ -1655,7 +1675,6 @@ def whatsapp_live():
 
     conn = db()
     business_id = get_default_business_id()
-
     config = conn.execute("""
         SELECT * FROM wa_api_config
         WHERE business_id=? ORDER BY id DESC LIMIT 1
@@ -1669,7 +1688,6 @@ def whatsapp_live():
             waba_id = request.form.get("waba_id", "").strip()
             new_token = request.form.get("access_token", "").strip()
             api_version = request.form.get("api_version", "v22.0").strip()
-
             old_token = config["access_token"] if config else ""
             access_token = new_token if new_token else old_token
 
@@ -1678,28 +1696,21 @@ def whatsapp_live():
                     UPDATE wa_api_config
                     SET phone_number_id=?, waba_id=?, access_token=?,
                         api_version=?, updated_at=? WHERE id=?
-                """, (
-                    phone_number_id, waba_id, access_token,
-                    api_version, now(), config["id"]
-                ))
+                """, (phone_number_id, waba_id, access_token,
+                      api_version, now(), config["id"]))
             else:
                 conn.execute("""
                     INSERT INTO wa_api_config
                     (business_id, phone_number_id, waba_id,
                      access_token, api_version, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?)
-                """, (
-                    business_id, phone_number_id, waba_id,
-                    access_token, api_version, now()
-                ))
-
+                """, (business_id, phone_number_id, waba_id,
+                      access_token, api_version, now()))
             conn.commit()
             flash("WhatsApp configuration saved.")
 
-        elif action == "send_message":
+        elif action in ("send_message", "send_template"):
             phone = normalize_whatsapp_number(request.form.get("phone", ""))
-            message = request.form.get("message", "").strip()
-
             config = conn.execute("""
                 SELECT * FROM wa_api_config
                 WHERE business_id=? ORDER BY id DESC LIMIT 1
@@ -1709,57 +1720,117 @@ def whatsapp_live():
                 flash("Please save WhatsApp API configuration first.")
             elif not config["access_token"] or not config["phone_number_id"]:
                 flash("WhatsApp access token and Phone Number ID are required.")
-            elif not phone or not message:
-                flash("Phone number and message are required.")
+            elif not phone:
+                flash("A valid recipient phone number is required.")
             else:
                 version = config["api_version"] or "v22.0"
-                url = (
+                api_url = (
                     f"https://graph.facebook.com/{version}/"
                     f"{config['phone_number_id']}/messages"
                 )
-
                 headers = {
                     "Authorization": f"Bearer {config['access_token']}",
                     "Content-Type": "application/json"
                 }
+                template_name = ""
+                template_language = ""
 
-                payload = {
-                    "messaging_product": "whatsapp",
-                    "recipient_type": "individual",
-                    "to": phone,
-                    "type": "text",
-                    "text": {"preview_url": False, "body": message}
-                }
+                if action == "send_template":
+                    template_name = request.form.get("template_name", "").strip()
+                    template_language = request.form.get(
+                        "template_language", "en_US"
+                    ).strip() or "en_US"
+                    raw_params = request.form.get("template_params", "").strip()
+                    params = [x.strip() for x in raw_params.splitlines() if x.strip()]
+
+                    if not template_name:
+                        flash("Meta-approved template name is required.")
+                        conn.close()
+                        return redirect(url_for("whatsapp_live"))
+
+                    components = []
+                    if params:
+                        components.append({
+                            "type": "body",
+                            "parameters": [
+                                {"type": "text", "text": value}
+                                for value in params
+                            ]
+                        })
+                    payload = {
+                        "messaging_product": "whatsapp",
+                        "recipient_type": "individual",
+                        "to": phone,
+                        "type": "template",
+                        "template": {
+                            "name": template_name,
+                            "language": {"code": template_language}
+                        }
+                    }
+                    if components:
+                        payload["template"]["components"] = components
+                    log_text = (
+                        f"Template: {template_name} | Language: {template_language} | "
+                        f"Parameters: {', '.join(params)}"
+                    )
+                else:
+                    message = request.form.get("message", "").strip()
+                    if not message:
+                        flash("Message text is required.")
+                        conn.close()
+                        return redirect(url_for("whatsapp_live"))
+                    payload = {
+                        "messaging_product": "whatsapp",
+                        "recipient_type": "individual",
+                        "to": phone,
+                        "type": "text",
+                        "text": {"preview_url": False, "body": message}
+                    }
+                    log_text = message
 
                 try:
                     response = requests.post(
-                        url, headers=headers, json=payload, timeout=30
+                        api_url, headers=headers, json=payload, timeout=30
                     )
                     try:
                         result = response.json()
                     except ValueError:
                         result = {"response": response.text}
 
-                    status = "Sent / Accepted" if response.status_code == 200 else "Failed"
+                    meta_id = ""
+                    if response.status_code in (200, 201):
+                        response_messages = result.get("messages") or []
+                        if response_messages:
+                            meta_id = response_messages[0].get("id", "")
 
+                    api_status = (
+                        "Accepted - awaiting webhook"
+                        if response.status_code in (200, 201) else "Failed"
+                    )
                     conn.execute("""
                         INSERT INTO messages
-                        (business_id, phone, message, direction, status, created_at)
-                        VALUES (?, ?, ?, 'Outbound', ?, ?)
-                    """, (business_id, phone, message, status, now()))
+                        (business_id, phone, message, direction, status, created_at,
+                         meta_message_id, template_name, template_language,
+                         api_response, updated_at)
+                        VALUES (?, ?, ?, 'Outbound', ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        business_id, phone, log_text, api_status, now(),
+                        meta_id, template_name, template_language,
+                        json.dumps(result, ensure_ascii=False)[:4000], now()
+                    ))
                     conn.commit()
 
-                    if response.status_code == 200:
+                    if response.status_code in (200, 201):
                         flash(
-                            f"Sent to: +{phone} | API status 200: "
-                            "request accepted by Meta."
+                            f"Meta accepted the request for +{phone}. "
+                            f"Message ID: {meta_id or 'not returned'}. "
+                            "Delivery updates depend on webhook configuration."
                         )
                     else:
                         flash(
                             f"WhatsApp API Error {response.status_code}: "
                             f"{str(result)[:500]}"
                         )
-
                 except requests.RequestException as exc:
                     flash("WhatsApp API connection failed: " + str(exc))
 
@@ -1767,17 +1838,19 @@ def whatsapp_live():
         SELECT * FROM wa_api_config
         WHERE business_id=? ORDER BY id DESC LIMIT 1
     """, (business_id,)).fetchone()
-
     phone_number_id = config["phone_number_id"] if config else ""
     waba_id = config["waba_id"] if config else ""
     api_version = config["api_version"] if config else "v22.0"
     token_configured = bool(config and config["access_token"])
+
+    recent_statuses = conn.execute("""
+        SELECT id, phone, message, status, meta_message_id, created_at, updated_at
+        FROM messages WHERE direction='Outbound'
+        ORDER BY id DESC LIMIT 30
+    """).fetchall()
     conn.close()
 
-    token_status = (
-        "Configured — hidden for security"
-        if token_configured else "Not configured"
-    )
+    token_status = "Configured — hidden for security" if token_configured else "Not configured"
 
     content = f"""
     <h2>WhatsApp Live Integration</h2>
@@ -1793,14 +1866,35 @@ def whatsapp_live():
         <button type="submit">Save WhatsApp Configuration</button>
       </form>
     </div>
-    <div class="card"><h3>Send WhatsApp Message</h3>
+    <div class="card"><h3>Send Free-Text WhatsApp Message</h3>
       <form method="post">
         <input type="hidden" name="action" value="send_message">
-        <label>Customer WhatsApp Number</label><input name="phone" placeholder="9876543210" required>
+        <label>Customer WhatsApp Number</label><input name="phone" placeholder="919876543210" required>
         <label>Message</label><textarea name="message" required></textarea>
-        <button type="submit">Send WhatsApp Message</button>
+        <button type="submit">Send Text Message</button>
       </form>
-      <p class="muted">Send only to recipients who have provided valid consent. WhatsApp template rules apply to business-initiated messages.</p>
+      <p class="muted">Free text is generally allowed within the customer-service 24-hour window. Outside that window use a Meta-approved template.</p>
+    </div>
+    <div class="card"><h3>Send Meta-Approved Template</h3>
+      <form method="post">
+        <input type="hidden" name="action" value="send_template">
+        <label>Recipient WhatsApp Number</label><input name="phone" placeholder="919876543210" required>
+        <label>Approved Template Name (exact Meta name)</label><input name="template_name" placeholder="hello_world" required>
+        <label>Template Language Code</label><input name="template_language" value="en_US" required>
+        <label>Body Parameters (one value per line, in template order)</label>
+        <textarea name="template_params" placeholder="Example: Customer Name&#10;Order Number&#10;Order Date"></textarea>
+        <button type="submit">Send Approved Template</button>
+      </form>
+      <p class="muted">Use only a template approved in Meta WhatsApp Manager. Template name/language and parameter count/order must match Meta's template definition.</p>
+    </div>
+    <div class="card"><h3>Recent Outbound Status</h3>
+      <p class="muted">Meta API acceptance is not delivery confirmation. Status updates appear when Meta webhook callbacks arrive.</p>
+      {table(recent_statuses, ["id", "phone", "message", "status", "meta_message_id", "created_at", "updated_at"])}
+    </div>
+    <div class="card"><h3>Webhook Configuration</h3>
+      <p>Callback URL: <code>{esc(request.url_root.rstrip('/'))}/webhook</code></p>
+      <p>Set a strong <code>WA_VERIFY_TOKEN</code> environment variable on Render and use the same value in Meta Webhooks.</p>
+      <p>Subscribe the WhatsApp Business Account to the <code>messages</code> webhook field. Set <code>WA_APP_SECRET</code> to your Meta App Secret to validate webhook signatures.</p>
     </div>
     """
     return layout(content)
@@ -2457,9 +2551,64 @@ def webhook():
 
         return Response("Webhook verification failed", status=403)
 
-    # Placeholder only. Validate X-Hub-Signature-256 with Meta App Secret
-    # before processing webhook data in production.
-    return {"status": "received"}, 200
+    # Validate Meta signature if the App Secret is configured.
+    app_secret = os.environ.get("WA_APP_SECRET", "").strip()
+    raw_body = request.get_data()
+
+    if app_secret:
+        signature = request.headers.get("X-Hub-Signature-256", "")
+        expected = "sha256=" + hmac.new(
+            app_secret.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        if not signature or not hmac.compare_digest(signature, expected):
+            app.logger.warning("Rejected WhatsApp webhook: invalid signature.")
+            return Response("Invalid webhook signature", status=403)
+    else:
+        app.logger.warning("WA_APP_SECRET not configured; webhook signature not validated.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return Response("Invalid JSON", status=400)
+
+    try:
+        conn = db()
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                for status_item in value.get("statuses", []):
+                    meta_id = status_item.get("id", "")
+                    meta_status = status_item.get("status", "").capitalize()
+                    recipient = status_item.get("recipient_id", "")
+                    timestamp = status_item.get("timestamp", "")
+                    errors = status_item.get("errors", [])
+                    detail = ""
+                    if errors:
+                        detail = " | ".join(
+                            str(error.get("code", "")) + ": " +
+                            str(error.get("title", error.get("message", "")))
+                            for error in errors
+                        )
+                    if not meta_id:
+                        continue
+                    final_status = meta_status or "Unknown"
+                    if detail:
+                        final_status += " — " + detail[:300]
+                    conn.execute("""
+                        UPDATE messages SET status=?, updated_at=?
+                        WHERE meta_message_id=?
+                    """, (final_status, now(), meta_id))
+                    app.logger.info(
+                        "WhatsApp status webhook: id=%s status=%s recipient=%s timestamp=%s",
+                        meta_id, meta_status, recipient, timestamp
+                    )
+        conn.commit()
+        conn.close()
+    except Exception:
+        app.logger.exception("WhatsApp webhook status processing failed.")
+        return Response("Webhook processing error", status=500)
+
+    return {"status": "processed"}, 200
 
 
 # ---------------------------------------------------------
