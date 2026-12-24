@@ -2339,7 +2339,7 @@ def login():
     if current_user():
         if current_user().get("role") == "Super Admin":
             return redirect(url_for("home"))
-        return redirect(url_for("portal"))
+        return redirect(url_for("tenant_workspace"))
 
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
@@ -2368,7 +2368,7 @@ def login():
             flash("Login successful.")
             if user["role"] == "Super Admin":
                 return redirect(url_for("home"))
-            return redirect(url_for("portal"))
+            return redirect(url_for("tenant_workspace"))
 
         flash("Invalid email or password, or account inactive.")
 
@@ -2407,6 +2407,7 @@ def portal():
 
     if user["role"] == "Super Admin":
         return redirect(url_for("home"))
+    return redirect(url_for("tenant_workspace"))
 
     business_id = user.get("business_id")
     if not business_id:
@@ -2557,7 +2558,7 @@ def security_middleware():
         return redirect(url_for("login"))
 
     if user.get("role") != "Super Admin":
-        if endpoint not in {"portal", "logout"}:
+        if endpoint not in {"portal", "logout", "tenant_workspace", "tenant_contacts", "tenant_campaigns", "tenant_revenue", "tenant_leads"}:
             abort(403)
 
 
@@ -2696,6 +2697,127 @@ def webhook():
         return Response("Webhook processing error", status=500)
 
     return {"status": "processed"}, 200
+
+
+
+# ---------------------------------------------------------
+# BUSINESS TENANT WORKSPACE (business users only)
+# Uses existing tables; no destructive schema changes.
+# ---------------------------------------------------------
+
+def tenant_user():
+    user = current_user()
+    if not user or user.get("role") == "Super Admin":
+        abort(403)
+    business_id = user.get("business_id")
+    if not business_id:
+        abort(403)
+    return user, int(business_id)
+
+
+def tenant_layout(title, active, content):
+    links = [
+        ("/workspace", "Overview"),
+        ("/workspace/contacts", "CRM Contacts"),
+        ("/workspace/campaigns", "Campaigns"),
+        ("/workspace/revenue", "Revenue"),
+        ("/workspace/leads", "Sales Pipeline"),
+        ("/portal", "Team & Account"),
+        ("/logout", "Logout"),
+    ]
+    nav = " ".join(
+        f'<a class="btn" style="background:{"#0f766e" if path==active else "#334155"};margin:3px" href="{path}">{esc(label)}</a>'
+        for path, label in links
+    )
+    return layout(f'<div class="card"><h2>{esc(title)}</h2><p>{nav}</p></div>{content}')
+
+
+@app.route("/workspace")
+@login_required
+def tenant_workspace():
+    user, business_id = tenant_user()
+    conn = db()
+    business = conn.execute("SELECT name,business_type FROM businesses WHERE id=?", (business_id,)).fetchone()
+    if not business:
+        conn.close(); abort(403)
+    counts = {
+        "Contacts": conn.execute("SELECT COUNT(*) c FROM contacts WHERE business_id=?", (business_id,)).fetchone()["c"],
+        "Opt-in Contacts": conn.execute("SELECT COUNT(*) c FROM contacts WHERE business_id=? AND opt_in=1", (business_id,)).fetchone()["c"],
+        "Campaigns": conn.execute("SELECT COUNT(*) c FROM campaigns WHERE business_id=?", (business_id,)).fetchone()["c"],
+        "Messages": conn.execute("SELECT COUNT(*) c FROM messages WHERE business_id=?", (business_id,)).fetchone()["c"],
+        "Revenue Entries": conn.execute("SELECT COUNT(*) c FROM revenue_entries WHERE business_id=?", (business_id,)).fetchone()["c"],
+        "Sales Leads": conn.execute("SELECT COUNT(*) c FROM sales_leads WHERE business_id=?", (business_id,)).fetchone()["c"],
+    }
+    recent = conn.execute("SELECT name,phone,email,opt_in,customer_type,created_at FROM contacts WHERE business_id=? ORDER BY id DESC LIMIT 10", (business_id,)).fetchall()
+    conn.close()
+    cards = "".join(f'<div class="metric"><span class="muted">{esc(k)}</span><strong>{v}</strong></div>' for k,v in counts.items())
+    content = f'<div class="card"><h3>{esc(business["name"])}</h3><p>Business type: {esc(business["business_type"])} | Signed in: {esc(user["name"])} ({esc(user["role"])})</p></div><div class="grid">{cards}</div><div class="card"><h3>Latest Contacts (your business only)</h3>{table(recent,["name","phone","email","opt_in","customer_type","created_at"])}</div>'
+    return tenant_layout("Business Workspace", "/workspace", content)
+
+
+@app.route("/workspace/contacts", methods=["GET","POST"])
+@login_required
+def tenant_contacts():
+    user, business_id = tenant_user(); conn=db()
+    if request.method == "POST":
+        name=request.form.get("name","").strip(); phone=normalize_whatsapp_number(request.form.get("phone","")); email=request.form.get("email","").strip()
+        source=request.form.get("source","Website").strip(); tags=request.form.get("tags","").strip(); opt_in=1 if request.form.get("opt_in")=="on" else 0
+        if not name: flash("Contact name is required.")
+        else:
+            conn.execute("INSERT INTO contacts (business_id,name,phone,email,source,tags,opt_in,customer_type,followup_status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",(business_id,name,phone,email,source,tags,opt_in,request.form.get("customer_type","Lead"),"Pending",now()))
+            conn.commit(); flash("Contact saved in your business CRM.")
+    rows=conn.execute("SELECT id,name,phone,email,source,opt_in,customer_type,followup_status,created_at FROM contacts WHERE business_id=? ORDER BY id DESC",(business_id,)).fetchall(); conn.close()
+    content=f'<div class="card"><h3>Add CRM Contact</h3><form method="post"><label>Name</label><input name="name" required><label>WhatsApp / Phone</label><input name="phone"><label>Email</label><input type="email" name="email"><label>Source</label><input name="source" value="Website"><label>Tags</label><input name="tags"><label>Customer Type</label><select name="customer_type"><option>Lead</option><option>Customer</option><option>VIP</option><option>Partner</option></select><label><input type="checkbox" name="opt_in"> WhatsApp consent / opt-in confirmed</label><button type="submit">Save Contact</button></form><p class="muted">Marketing sends should only target contacts with recorded consent and follow WhatsApp policy.</p></div><div class="card"><h3>Your CRM Contacts</h3>{table(rows,["id","name","phone","email","source","opt_in","customer_type","followup_status","created_at"])}</div>'
+    return tenant_layout("CRM Contacts", "/workspace/contacts", content)
+
+
+@app.route("/workspace/campaigns", methods=["GET","POST"])
+@login_required
+def tenant_campaigns():
+    user,business_id=tenant_user(); conn=db()
+    if request.method=="POST":
+        name=request.form.get("name","").strip(); message=request.form.get("message","").strip()
+        if not name or not message: flash("Campaign name and message are required.")
+        else:
+            total=conn.execute("SELECT COUNT(*) c FROM contacts WHERE business_id=? AND opt_in=1",(business_id,)).fetchone()["c"]
+            conn.execute("INSERT INTO campaigns (business_id,name,message,total_contacts,status,created_at) VALUES (?,?,?,?,?,?)",(business_id,name,message,total,"Draft",now()))
+            conn.commit(); flash(f"Campaign draft saved. Eligible opted-in contacts: {total}. Sending is not triggered here.")
+    rows=conn.execute("SELECT id,name,message,total_contacts,status,created_at FROM campaigns WHERE business_id=? ORDER BY id DESC",(business_id,)).fetchall(); conn.close()
+    content=f'<div class="card"><h3>Create Campaign Draft</h3><form method="post"><label>Campaign Name</label><input name="name" required><label>Message (draft)</label><textarea name="message" required></textarea><button type="submit">Save Draft</button></form><p class="muted">This workspace saves campaign drafts only. Live WhatsApp sending requires the Super Admin-managed Meta Cloud API setup and approved templates.</p></div><div class="card"><h3>Your Campaigns</h3>{table(rows,["id","name","message","total_contacts","status","created_at"])}</div>'
+    return tenant_layout("Campaigns", "/workspace/campaigns", content)
+
+
+@app.route("/workspace/revenue", methods=["GET","POST"])
+@login_required
+def tenant_revenue():
+    user,business_id=tenant_user(); conn=db()
+    if request.method=="POST":
+        description=request.form.get("description","").strip(); amount=request.form.get("amount","0"); entry_type=request.form.get("entry_type","Income"); entry_date=request.form.get("entry_date") or datetime.date.today().isoformat()
+        try: amount=float(amount)
+        except ValueError: amount=-1
+        if not description or amount<0 or entry_type not in ["Income","Expense"]: flash("Enter a valid description, amount and type.")
+        else:
+            conn.execute("INSERT INTO revenue_entries (business_id,description,amount,entry_type,entry_date,created_at) VALUES (?,?,?,?,?,?)",(business_id,description,amount,entry_type,entry_date,now())); conn.commit(); flash("Revenue entry saved.")
+    rows=conn.execute("SELECT id,description,amount,entry_type,entry_date,created_at FROM revenue_entries WHERE business_id=? ORDER BY id DESC",(business_id,)).fetchall()
+    total=conn.execute("SELECT COALESCE(SUM(CASE WHEN entry_type='Income' THEN amount ELSE -amount END),0) total FROM revenue_entries WHERE business_id=?",(business_id,)).fetchone()["total"]; conn.close()
+    content=f'<div class="metric"><span class="muted">Net recorded amount</span><strong>₹{total:,.2f}</strong></div><div class="card"><h3>Add Income / Expense</h3><form method="post"><label>Description</label><input name="description" required><label>Amount (INR)</label><input name="amount" type="number" min="0" step="0.01" required><label>Type</label><select name="entry_type"><option>Income</option><option>Expense</option></select><label>Date</label><input type="date" name="entry_date"><button type="submit">Save Entry</button></form></div><div class="card"><h3>Your Revenue Entries</h3>{table(rows,["id","description","amount","entry_type","entry_date","created_at"])}</div>'
+    return tenant_layout("Revenue Analyzer", "/workspace/revenue", content)
+
+
+@app.route("/workspace/leads", methods=["GET","POST"])
+@login_required
+def tenant_leads():
+    user,business_id=tenant_user(); conn=db()
+    if request.method=="POST":
+        title=request.form.get("title","").strip(); stage=request.form.get("stage","New"); notes=request.form.get("notes","").strip(); value=request.form.get("expected_value","0")
+        try: value=float(value)
+        except ValueError: value=-1
+        if not title or value<0 or stage not in ["New","Qualified","Proposal","Negotiation","Won","Lost"]: flash("Enter valid lead details.")
+        else:
+            conn.execute("INSERT INTO sales_leads (business_id,title,stage,expected_value,notes,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",(business_id,title,stage,value,notes,now(),now())); conn.commit(); flash("Sales lead added.")
+    rows=conn.execute("SELECT id,title,stage,expected_value,notes,created_at,updated_at FROM sales_leads WHERE business_id=? ORDER BY id DESC",(business_id,)).fetchall(); conn.close()
+    content=f'<div class="card"><h3>Add Sales Lead</h3><form method="post"><label>Lead / Opportunity</label><input name="title" required><label>Stage</label><select name="stage"><option>New</option><option>Qualified</option><option>Proposal</option><option>Negotiation</option><option>Won</option><option>Lost</option></select><label>Expected Value (INR)</label><input name="expected_value" type="number" min="0" step="0.01"><label>Notes</label><textarea name="notes"></textarea><button type="submit">Save Lead</button></form></div><div class="card"><h3>Your Sales Pipeline</h3>{table(rows,["id","title","stage","expected_value","notes","created_at","updated_at"])}</div>'
+    return tenant_layout("Sales Pipeline", "/workspace/leads", content)
 
 
 # ---------------------------------------------------------
