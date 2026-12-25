@@ -219,6 +219,36 @@ def init_db():
         )
     """)
 
+    # Smart Customer Automation additions (safe, additive; old data remains intact)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS automation_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, business_id INTEGER, contact_id INTEGER,
+            automation_type TEXT NOT NULL, channel TEXT DEFAULT 'WhatsApp',
+            message TEXT, status TEXT DEFAULT 'Queued', result TEXT,
+            scheduled_at TEXT, created_at TEXT, updated_at TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS automation_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, business_id INTEGER, name TEXT NOT NULL,
+            trigger_type TEXT NOT NULL, message_template TEXT NOT NULL,
+            enabled INTEGER DEFAULT 1, created_at TEXT, updated_at TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS customer_calls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, business_id INTEGER, contact_id INTEGER,
+            call_status TEXT NOT NULL, notes TEXT, followup_at TEXT, created_at TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS payment_receipts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, business_id INTEGER, contact_id INTEGER,
+            receipt_no TEXT NOT NULL, description TEXT, amount REAL DEFAULT 0,
+            payment_mode TEXT, payment_date TEXT, created_at TEXT
+        )
+    """)
+
     # Safe additive migrations for existing message records (preserves old data)
     message_columns = {
         row["name"]
@@ -343,6 +373,7 @@ def layout(content):
     <a href="/ai-brain/">AI Business Brain</a>
     <a href="/customer-360">Customer 360</a>
     <a href="/followup-intelligence">Follow-ups</a>
+    <a href="/automation">Smart Automation</a>
     <a href="/revenue-analyzer">Revenue</a>
     <a href="/growth-advisor">Growth Advisor</a>
     <a href="/sales-pipeline">Sales Pipeline</a>
@@ -438,7 +469,7 @@ def layout(content):
     <body>
       <header>
         <span class="user">""" + user_label + """</span>
-        <h2>CyberBridge WA Suite V2 + AI Business Brain</h2>
+        <h2>CyberBridge WA Suite V2 + AI Business Brain • Smart Automation V3</h2>
         <div class="sub">Universal Business Automation • Marathi + English</div>
       </header>
       <nav>""" + nav + """
@@ -490,11 +521,6 @@ def table(rows, cols):
 
 @app.route("/")
 def home():
-    # SaaS tenant users (Owner/Manager/Staff) should use their scoped workspace.
-    user = current_user()
-    if user and user.get("role") != "Super Admin":
-        return redirect(url_for("tenant_workspace"))
-
     conn = db()
     metrics = {}
 
@@ -2563,11 +2589,7 @@ def security_middleware():
         return redirect(url_for("login"))
 
     if user.get("role") != "Super Admin":
-        if endpoint not in {
-            "home", "portal", "logout", "tenant_workspace",
-            "tenant_contacts", "tenant_campaigns", "tenant_revenue",
-            "tenant_leads"
-        }:
+        if endpoint not in {"portal", "logout", "tenant_workspace", "tenant_contacts", "tenant_campaigns", "tenant_revenue", "tenant_leads", "tenant_automation"}:
             abort(403)
 
 
@@ -2731,6 +2753,7 @@ def tenant_layout(title, active, content):
         ("/workspace/campaigns", "Campaigns"),
         ("/workspace/revenue", "Revenue"),
         ("/workspace/leads", "Sales Pipeline"),
+        ("/automation", "Smart Automation"),
         ("/portal", "Team & Account"),
         ("/logout", "Logout"),
     ]
@@ -2830,6 +2853,120 @@ def tenant_leads():
 
 
 # ---------------------------------------------------------
+# SMART CUSTOMER AUTOMATION (V3 add-on; migration-safe)
+# ---------------------------------------------------------
+
+@app.route("/automation", methods=["GET", "POST"])
+@login_required
+def tenant_automation():
+    user, business_id = tenant_user()
+    conn = db()
+    contacts = conn.execute(
+        "SELECT id,name,phone,opt_in FROM contacts WHERE business_id=? ORDER BY name",
+        (business_id,)
+    ).fetchall()
+    if request.method == "POST":
+        action = request.form.get("action", "").strip()
+        contact_id = request.form.get("contact_id", type=int)
+        contact = conn.execute(
+            "SELECT id,name,phone,opt_in FROM contacts WHERE id=? AND business_id=?",
+            (contact_id, business_id)
+        ).fetchone() if contact_id else None
+        if action == "call_log":
+            status = request.form.get("call_status", "Completed")
+            notes = request.form.get("call_notes", "").strip()
+            followup_at = request.form.get("followup_at", "").strip()
+            if not contact or status not in ["Completed", "Missed", "No Answer"]:
+                flash("Select a valid customer and call status.")
+            else:
+                conn.execute(
+                    "INSERT INTO customer_calls(business_id,contact_id,call_status,notes,followup_at,created_at) VALUES(?,?,?,?,?,?)",
+                    (business_id, contact_id, status, notes, followup_at or None, now())
+                )
+                conn.execute(
+                    "INSERT INTO customer_events(business_id,contact_id,event_type,details,created_at) VALUES(?,?,?,?,?)",
+                    (business_id, contact_id, "Call " + status, notes, now())
+                )
+                msg = f"नमस्कार {contact['name']}, आजच्या फोनवरील चर्चेबद्दल धन्यवाद. {notes or 'आपल्याला काही मदत हवी असल्यास आम्हाला कळवा.'}"
+                conn.execute(
+                    "INSERT INTO automation_runs(business_id,contact_id,automation_type,channel,message,status,scheduled_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (business_id, contact_id, "Call Follow-up", "WhatsApp", msg, "Queued - Review Before Send", followup_at or now(), now(), now())
+                )
+                conn.commit()
+                flash("Call log saved. WhatsApp follow-up queue तयार झाली; पाठवण्यापूर्वी consent आणि message तपासा.")
+        elif action == "payment":
+            description = request.form.get("payment_description", "Payment").strip()
+            amount = request.form.get("payment_amount", type=float)
+            mode = request.form.get("payment_mode", "UPI")
+            payment_date = request.form.get("payment_date") or datetime.date.today().isoformat()
+            if not contact or amount is None or amount <= 0:
+                flash("Valid customer आणि payment amount द्या.")
+            else:
+                receipt_no = "CBR-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(2).upper()
+                conn.execute(
+                    "INSERT INTO payment_receipts(business_id,contact_id,receipt_no,description,amount,payment_mode,payment_date,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (business_id, contact_id, receipt_no, description, amount, mode, payment_date, now())
+                )
+                conn.execute(
+                    "INSERT INTO revenue_entries(business_id,contact_id,description,amount,entry_type,entry_date,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (business_id, contact_id, description + " | Receipt " + receipt_no, amount, "Income", payment_date, now())
+                )
+                msg = f"नमस्कार {contact['name']}, आपले ₹{amount:,.2f} payment प्राप्त झाले. पावती क्रमांक: {receipt_no}. धन्यवाद!"
+                conn.execute(
+                    "INSERT INTO automation_runs(business_id,contact_id,automation_type,channel,message,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (business_id, contact_id, "Payment Receipt Confirmation", "WhatsApp", msg, "Queued - Review Before Send", now(), now(), now())
+                )
+                conn.commit()
+                flash(f"Payment आणि receipt record saved ({receipt_no}). WhatsApp confirmation queue झाली.")
+        elif action == "queue_message":
+            kind = request.form.get("automation_type", "Customer Follow-up")
+            message = request.form.get("automation_message", "").strip()
+            scheduled_at = request.form.get("scheduled_at", "").strip()
+            allowed_kinds = ["Festival Greeting", "Birthday Greeting", "Payment Reminder", "Quotation Follow-up", "New Enquiry Welcome", "Service Feedback", "Customer Follow-up"]
+            if not contact or not message or kind not in allowed_kinds:
+                flash("Customer, message आणि valid automation type निवडा.")
+            elif not contact["opt_in"]:
+                flash("या contact साठी WhatsApp opt-in नोंदलेले नाही. Message queue करण्याआधी consent घ्या.")
+            else:
+                conn.execute(
+                    "INSERT INTO automation_runs(business_id,contact_id,automation_type,channel,message,status,scheduled_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (business_id, contact_id, kind, "WhatsApp", message, "Queued - Review Before Send", scheduled_at or now(), now(), now())
+                )
+                conn.commit()
+                flash("Automation message queue मध्ये save झाला. Live sending साठी Meta Cloud API आणि approved template लागेल.")
+        else:
+            flash("Unknown automation action.")
+
+    run_rows = conn.execute(
+        "SELECT r.id,c.name,r.automation_type,r.message,r.status,r.scheduled_at,r.created_at FROM automation_runs r LEFT JOIN contacts c ON c.id=r.contact_id WHERE r.business_id=? ORDER BY r.id DESC LIMIT 50",
+        (business_id,)
+    ).fetchall()
+    call_rows = conn.execute(
+        "SELECT cc.id,c.name,cc.call_status,cc.notes,cc.followup_at,cc.created_at FROM customer_calls cc LEFT JOIN contacts c ON c.id=cc.contact_id WHERE cc.business_id=? ORDER BY cc.id DESC LIMIT 25",
+        (business_id,)
+    ).fetchall()
+    receipt_rows = conn.execute(
+        "SELECT pr.id,pr.receipt_no,c.name,pr.description,pr.amount,pr.payment_mode,pr.payment_date FROM payment_receipts pr LEFT JOIN contacts c ON c.id=pr.contact_id WHERE pr.business_id=? ORDER BY pr.id DESC LIMIT 25",
+        (business_id,)
+    ).fetchall()
+    conn.close()
+    contact_options = "".join(
+        f'<option value="{c["id"]}">{esc(c["name"])} — {esc(c["phone"])} (Opt-in: {"Yes" if c["opt_in"] else "No"})</option>'
+        for c in contacts
+    )
+    content = f'''<div class="card"><h2>Smart Customer Automation • V3</h2>
+      <p>Call follow-up, payment receipt, reminders, greetings, quote follow-up आणि customer journey queue एकाच ठिकाणी.</p>
+      <p class="muted"><b>Important:</b> या version मध्ये events/queue/records तयार होतात. Queue म्हणजे live WhatsApp delivery नाही. Live sending साठी Meta Cloud API config, opt-in आणि लागू असल्यास approved templates लागतात. Scheduled jobs साठी hosting वर scheduler/worker जोडावा लागेल.</p></div>
+      <div class="grid"><div class="card"><h3>📞 Call → Follow-up</h3><form method="post"><input type="hidden" name="action" value="call_log"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Call Status</label><select name="call_status"><option>Completed</option><option>Missed</option><option>No Answer</option></select><label>Call Notes / Follow-up text</label><textarea name="call_notes" placeholder="Discussed demo; send quotation"></textarea><label>Follow-up time (optional)</label><input name="followup_at" type="datetime-local"><button type="submit">Save Call & Queue Follow-up</button></form></div>
+      <div class="card"><h3>💳 Payment → Receipt Confirmation</h3><form method="post"><input type="hidden" name="action" value="payment"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Payment description</label><input name="payment_description" required value="Service Payment"><label>Amount ₹</label><input name="payment_amount" type="number" min="0.01" step="0.01" required><label>Mode</label><select name="payment_mode"><option>UPI</option><option>Cash</option><option>Bank Transfer</option><option>Card</option><option>Other</option></select><label>Date</label><input name="payment_date" type="date"><button type="submit">Record Payment & Queue Receipt Msg</button></form></div>
+      <div class="card"><h3>🎉 Customer Message Automation</h3><form method="post"><input type="hidden" name="action" value="queue_message"><label>Customer (WhatsApp opt-in required)</label><select name="contact_id" required>{contact_options}</select><label>Automation Type</label><select name="automation_type"><option>Festival Greeting</option><option>Birthday Greeting</option><option>Payment Reminder</option><option>Quotation Follow-up</option><option>New Enquiry Welcome</option><option>Service Feedback</option><option>Customer Follow-up</option></select><label>Message (Marathi / English)</label><textarea name="automation_message" required placeholder="नमस्कार ग्राहक, ..."></textarea><label>Schedule (optional)</label><input name="scheduled_at" type="datetime-local"><button type="submit">Queue Message</button></form></div></div>
+      <div class="card"><h3>Automation Queue / History</h3>{table(run_rows,["id","name","automation_type","message","status","scheduled_at","created_at"])}</div>
+      <div class="card"><h3>Call History</h3>{table(call_rows,["id","name","call_status","notes","followup_at","created_at"])}</div>
+      <div class="card"><h3>Payment Receipts (Record)</h3>{table(receipt_rows,["id","receipt_no","name","description","amount","payment_mode","payment_date"])}</div>'''
+    return tenant_layout("Smart Customer Automation", "/automation", content)
+
+
+# ---------------------------------------------------------
 # APPLICATION INITIALIZATION
 # ---------------------------------------------------------
 
@@ -2842,7 +2979,7 @@ bootstrap_super_admin()
 # ---------------------------------------------------------
 
 if __name__ == "__main__":
-    print("CyberBridge WA Suite V2 starting...")
+    print("CyberBridge WA Suite V2 + Smart Automation V3 starting...")
     print("Local URL: http://127.0.0.1:5000")
 
     app.run(
