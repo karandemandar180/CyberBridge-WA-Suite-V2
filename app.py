@@ -490,6 +490,11 @@ def table(rows, cols):
 
 @app.route("/")
 def home():
+    # SaaS tenant users (Owner/Manager/Staff) should use their scoped workspace.
+    user = current_user()
+    if user and user.get("role") != "Super Admin":
+        return redirect(url_for("tenant_workspace"))
+
     conn = db()
     metrics = {}
 
@@ -2558,7 +2563,11 @@ def security_middleware():
         return redirect(url_for("login"))
 
     if user.get("role") != "Super Admin":
-        if endpoint not in {"portal", "logout", "tenant_workspace", "tenant_contacts", "tenant_campaigns", "tenant_revenue", "tenant_leads"}:
+        if endpoint not in {
+            "home", "portal", "logout", "tenant_workspace",
+            "tenant_contacts", "tenant_campaigns", "tenant_revenue",
+            "tenant_leads"
+        }:
             abort(403)
 
 
