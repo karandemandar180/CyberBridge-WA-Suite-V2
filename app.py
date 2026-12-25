@@ -2859,7 +2859,22 @@ def tenant_leads():
 @app.route("/automation", methods=["GET", "POST"])
 @login_required
 def tenant_automation():
-    user, business_id = tenant_user()
+    user = current_user()
+    # Super Admin can select business context. Tenant users remain restricted
+    # to the business assigned to their own account.
+    if user and user.get("role") == "Super Admin":
+        selected_business = request.form.get("business_id") if request.method == "POST" else request.args.get("business_id")
+        try:
+            business_id = int(selected_business) if selected_business else get_default_business_id()
+        except (TypeError, ValueError):
+            business_id = None
+        check_conn = db()
+        valid_business = check_conn.execute("SELECT id FROM businesses WHERE id=?", (business_id,)).fetchone() if business_id else None
+        check_conn.close()
+        if not valid_business:
+            abort(403)
+    else:
+        user, business_id = tenant_user()
     conn = db()
     contacts = conn.execute(
         "SELECT id,name,phone,opt_in FROM contacts WHERE business_id=? ORDER BY name",
@@ -2954,12 +2969,22 @@ def tenant_automation():
         f'<option value="{c["id"]}">{esc(c["name"])} — {esc(c["phone"])} (Opt-in: {"Yes" if c["opt_in"] else "No"})</option>'
         for c in contacts
     )
-    content = f'''<div class="card"><h2>Smart Customer Automation • V3</h2>
+    admin_business_selector = ""
+    if user and user.get("role") == "Super Admin":
+        admin_business_selector = f'''<div class="card"><h3>Super Admin — Select Business</h3>
+          <form method="get" action="/automation">
+            <label>Business Workspace</label>
+            <select name="business_id" required>{business_options(business_id)}</select>
+            <button type="submit">Open Selected Business Automation</button>
+          </form>
+        </div>'''
+
+    content = f'''{admin_business_selector}<div class="card"><h2>Smart Customer Automation • V3</h2>
       <p>Call follow-up, payment receipt, reminders, greetings, quote follow-up आणि customer journey queue एकाच ठिकाणी.</p>
       <p class="muted"><b>Important:</b> या version मध्ये events/queue/records तयार होतात. Queue म्हणजे live WhatsApp delivery नाही. Live sending साठी Meta Cloud API config, opt-in आणि लागू असल्यास approved templates लागतात. Scheduled jobs साठी hosting वर scheduler/worker जोडावा लागेल.</p></div>
-      <div class="grid"><div class="card"><h3>📞 Call → Follow-up</h3><form method="post"><input type="hidden" name="action" value="call_log"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Call Status</label><select name="call_status"><option>Completed</option><option>Missed</option><option>No Answer</option></select><label>Call Notes / Follow-up text</label><textarea name="call_notes" placeholder="Discussed demo; send quotation"></textarea><label>Follow-up time (optional)</label><input name="followup_at" type="datetime-local"><button type="submit">Save Call & Queue Follow-up</button></form></div>
-      <div class="card"><h3>💳 Payment → Receipt Confirmation</h3><form method="post"><input type="hidden" name="action" value="payment"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Payment description</label><input name="payment_description" required value="Service Payment"><label>Amount ₹</label><input name="payment_amount" type="number" min="0.01" step="0.01" required><label>Mode</label><select name="payment_mode"><option>UPI</option><option>Cash</option><option>Bank Transfer</option><option>Card</option><option>Other</option></select><label>Date</label><input name="payment_date" type="date"><button type="submit">Record Payment & Queue Receipt Msg</button></form></div>
-      <div class="card"><h3>🎉 Customer Message Automation</h3><form method="post"><input type="hidden" name="action" value="queue_message"><label>Customer (WhatsApp opt-in required)</label><select name="contact_id" required>{contact_options}</select><label>Automation Type</label><select name="automation_type"><option>Festival Greeting</option><option>Birthday Greeting</option><option>Payment Reminder</option><option>Quotation Follow-up</option><option>New Enquiry Welcome</option><option>Service Feedback</option><option>Customer Follow-up</option></select><label>Message (Marathi / English)</label><textarea name="automation_message" required placeholder="नमस्कार ग्राहक, ..."></textarea><label>Schedule (optional)</label><input name="scheduled_at" type="datetime-local"><button type="submit">Queue Message</button></form></div></div>
+      <div class="grid"><div class="card"><h3>📞 Call → Follow-up</h3><form method="post"><input type="hidden" name="business_id" value="{business_id}"><input type="hidden" name="action" value="call_log"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Call Status</label><select name="call_status"><option>Completed</option><option>Missed</option><option>No Answer</option></select><label>Call Notes / Follow-up text</label><textarea name="call_notes" placeholder="Discussed demo; send quotation"></textarea><label>Follow-up time (optional)</label><input name="followup_at" type="datetime-local"><button type="submit">Save Call & Queue Follow-up</button></form></div>
+      <div class="card"><h3>💳 Payment → Receipt Confirmation</h3><form method="post"><input type="hidden" name="business_id" value="{business_id}"><input type="hidden" name="action" value="payment"><label>Customer</label><select name="contact_id" required>{contact_options}</select><label>Payment description</label><input name="payment_description" required value="Service Payment"><label>Amount ₹</label><input name="payment_amount" type="number" min="0.01" step="0.01" required><label>Mode</label><select name="payment_mode"><option>UPI</option><option>Cash</option><option>Bank Transfer</option><option>Card</option><option>Other</option></select><label>Date</label><input name="payment_date" type="date"><button type="submit">Record Payment & Queue Receipt Msg</button></form></div>
+      <div class="card"><h3>🎉 Customer Message Automation</h3><form method="post"><input type="hidden" name="business_id" value="{business_id}"><input type="hidden" name="action" value="queue_message"><label>Customer (WhatsApp opt-in required)</label><select name="contact_id" required>{contact_options}</select><label>Automation Type</label><select name="automation_type"><option>Festival Greeting</option><option>Birthday Greeting</option><option>Payment Reminder</option><option>Quotation Follow-up</option><option>New Enquiry Welcome</option><option>Service Feedback</option><option>Customer Follow-up</option></select><label>Message (Marathi / English)</label><textarea name="automation_message" required placeholder="नमस्कार ग्राहक, ..."></textarea><label>Schedule (optional)</label><input name="scheduled_at" type="datetime-local"><button type="submit">Queue Message</button></form></div></div>
       <div class="card"><h3>Automation Queue / History</h3>{table(run_rows,["id","name","automation_type","message","status","scheduled_at","created_at"])}</div>
       <div class="card"><h3>Call History</h3>{table(call_rows,["id","name","call_status","notes","followup_at","created_at"])}</div>
       <div class="card"><h3>Payment Receipts (Record)</h3>{table(receipt_rows,["id","receipt_no","name","description","amount","payment_mode","payment_date"])}</div>'''
